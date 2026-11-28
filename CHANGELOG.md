@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Add a bounded RDMA independent-client resource staircase with raw terminal,
+  operation-drain and process-lifecycle checks; document disk2-only diagnostics
+  separately from earlier two-physical-disk runs; flag directory-dependent
+  routing as a blocker for strict causal A/B comparisons.
+
 - Add bounded RDMA RAM/coalescer configuration and local capacity diagnostics,
   independent cold-key concurrency probes and observable memory/MR budgets;
   retain explicit resource-sampling omissions when an owned client exits.

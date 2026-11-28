@@ -348,7 +348,7 @@ if(DFKV_BUILD_TESTS)
               -s ${CMAKE_CURRENT_SOURCE_DIR}/test/python
               -p test_boundary_startup.py)
     set_tests_properties(python_boundary_startup PROPERTIES TIMEOUT 60)
-    foreach(runtime_test matrix_resources runtime_matrix runtime_probe)
+    foreach(runtime_test matrix_resources runtime_matrix runtime_probe resource_staircase)
       add_test(NAME python_${runtime_test}
         COMMAND ${PYTHON3} -m unittest discover
                 -s ${CMAKE_CURRENT_SOURCE_DIR}/test/python
