@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add bounded RDMA RAM/coalescer configuration and local capacity diagnostics,
+  independent cold-key concurrency probes and observable memory/MR budgets;
+  retain explicit resource-sampling omissions when an owned client exits.
+
 - Add RDMA MAX_READS/bucket-boundary diagnostics, identity-bound server/client
   resource sampling and fail-closed startup rejection checks, with unit tests
   and explicit limits on synthetic stability and resource-accounting claims.

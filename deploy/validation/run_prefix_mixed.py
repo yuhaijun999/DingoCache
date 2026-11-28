@@ -305,6 +305,11 @@ def run_client(command, env, log_path, sampler, *, timeout=CLIENT_TIMEOUT_SEC, r
             child = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL,
                                      stdout=log, stderr=subprocess.STDOUT)
             receipt.update(state='running', pid=child.pid)
+            # Only opt-in samplers receive the owned Popen, so an observation
+            # racing natural exit can prove that exit without trusting a PID.
+            attach = getattr(sampler, 'set_client_process', None)
+            if attach is not None:
+                attach(child)
             start = time.monotonic()
             next_sample = start
             while child.poll() is None:
