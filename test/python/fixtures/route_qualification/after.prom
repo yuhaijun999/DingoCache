@@ -1,0 +1,36 @@
+# Subset of a real RDMA disk-ACK PUT snapshot; not simulated metrics.
+# Full source SHA256: 9b45c75272a757dd4b8cb8ad7a83dfbbb4b340084c1823e551b80564e6d6b385
+dfkv_storage_healthy 1
+dfkv_cache_put_total 1
+dfkv_cache_hit_total 0
+dfkv_cache_miss_total 0
+dfkv_bytes_written_total 4096
+dfkv_errors_total{op="put",status="io"} 0
+dfkv_errors_total{op="get",status="io"} 0
+dfkv_errors_total{op="any",status="invalid"} 0
+dfkv_disk_objects{disk="/data/disk1/cases/fixed-prefix-v1"} 1
+dfkv_disk_objects{disk="/data/disk2/cases/fixed-prefix-v1"} 0
+dfkv_disk_objects{disk="/data/disk3/cases/fixed-prefix-v1"} 0
+dfkv_slab_lifetime_read_success_total 0
+dfkv_slab_healthy 1
+dfkv_rdma_pull_requests_dispatched_total{path="sync"} 0
+dfkv_rdma_pull_requests_terminal_total{path="sync",result="success_nonempty"} 0
+dfkv_rdma_pull_requests_terminal_total{path="sync",result="success_empty"} 0
+dfkv_rdma_pull_requests_terminal_total{path="sync",result="not_found"} 0
+dfkv_rdma_pull_requests_terminal_total{path="sync",result="invalid"} 0
+dfkv_rdma_pull_requests_terminal_total{path="sync",result="cache_full"} 0
+dfkv_rdma_pull_requests_terminal_total{path="sync",result="io_error"} 0
+dfkv_rdma_pull_requests_terminal_total{path="sync",result="admission_refused"} 0
+dfkv_rdma_pull_requests_terminal_total{path="sync",result="cancelled"} 0
+dfkv_rdma_pull_requests_terminal_total{path="sync",result="other"} 0
+dfkv_rdma_pull_requests_dispatched_total{path="uring"} 0
+dfkv_rdma_pull_requests_terminal_total{path="uring",result="success_nonempty"} 0
+dfkv_rdma_pull_requests_terminal_total{path="uring",result="success_empty"} 0
+dfkv_rdma_pull_requests_terminal_total{path="uring",result="not_found"} 0
+dfkv_rdma_pull_requests_terminal_total{path="uring",result="invalid"} 0
+dfkv_rdma_pull_requests_terminal_total{path="uring",result="cache_full"} 0
+dfkv_rdma_pull_requests_terminal_total{path="uring",result="io_error"} 0
+dfkv_rdma_pull_requests_terminal_total{path="uring",result="admission_refused"} 0
+dfkv_rdma_pull_requests_terminal_total{path="uring",result="cancelled"} 0
+dfkv_rdma_pull_requests_terminal_total{path="uring",result="other"} 0
+dfkv_uring_reads_total 0

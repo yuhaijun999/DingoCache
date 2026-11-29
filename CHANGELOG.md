@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add opt-in fixed-path RDMA route qualification and serial fresh-store validation,
+  using the production C++ key/ring oracle, complete route fingerprints and
+  fail-closed archive/audit/cleanup gates; keep production policies unchanged.
+
 - Add a bounded RDMA independent-client resource staircase with raw terminal,
   operation-drain and process-lifecycle checks; document disk2-only diagnostics
   separately from earlier two-physical-disk runs; flag directory-dependent

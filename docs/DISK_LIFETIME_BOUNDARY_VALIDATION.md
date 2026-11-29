@@ -4,6 +4,8 @@
 [RAM／coalescer 运行矩阵报告](DISK_LIFETIME_RUNTIME_MATRIX_VALIDATION.md)。
 后续单物理 disk2 新环境进度见
 [disk2 运行闭环报告](DISK_LIFETIME_DISK2_CLOSURE_VALIDATION.md)。
+后续固定路由资格与复测进度见
+[固定路由验证报告](DISK_LIFETIME_FIXED_ROUTE_VALIDATION.md)。
 本文保留上一轮的冻结范围与结论，不追溯扩大原有覆盖。
 
 ## 状态与范围

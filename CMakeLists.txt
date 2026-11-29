@@ -157,6 +157,10 @@ install(FILES CMakeLists.txt Makefile Dockerfile .dockerignore
 # --- tests ---
 if(DFKV_BUILD_TESTS)
   enable_testing()
+  # Validation-only helper: offline routing must use the production key/ring.
+  add_executable(dfkv_disk_route_probe
+    ${CMAKE_CURRENT_SOURCE_DIR}/deploy/validation/disk_route_probe.cc)
+  target_link_libraries(dfkv_disk_route_probe PRIVATE dfkv_core)
   include(FetchContent)
   FetchContent_Declare(googletest
     URL https://github.com/google/googletest/releases/download/v1.17.0/googletest-1.17.0.tar.gz
@@ -348,13 +352,19 @@ if(DFKV_BUILD_TESTS)
               -s ${CMAKE_CURRENT_SOURCE_DIR}/test/python
               -p test_boundary_startup.py)
     set_tests_properties(python_boundary_startup PROPERTIES TIMEOUT 60)
-    foreach(runtime_test matrix_resources runtime_matrix runtime_probe resource_staircase)
+    foreach(runtime_test matrix_resources runtime_matrix runtime_probe resource_staircase fixed_route_lifecycle fixed_route_case)
       add_test(NAME python_${runtime_test}
         COMMAND ${PYTHON3} -m unittest discover
                 -s ${CMAKE_CURRENT_SOURCE_DIR}/test/python
                 -p test_${runtime_test}.py)
       set_tests_properties(python_${runtime_test} PROPERTIES TIMEOUT 60)
     endforeach()
+    add_test(NAME python_disk_route_probe
+      COMMAND ${PYTHON3} -m unittest discover
+              -s ${CMAKE_CURRENT_SOURCE_DIR}/test/python
+              -p test_disk_route_probe.py)
+    set_tests_properties(python_disk_route_probe PROPERTIES
+      TIMEOUT 60 ENVIRONMENT "DFKV_ROUTE_PROBE=$<TARGET_FILE:dfkv_disk_route_probe>")
     add_test(NAME python_eviction_ab_prepare
       COMMAND ${PYTHON3} -m unittest discover
               -s ${CMAKE_CURRENT_SOURCE_DIR}/test/python
