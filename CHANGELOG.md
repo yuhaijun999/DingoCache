@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add offline prefix first-break attribution, controlled allocator victim tests
+  and explicit bounded protection-window diagnostics; distinguish observed
+  misses from unobserved suffix residency and keep production rules unchanged.
+
 - Add opt-in fixed-path RDMA route qualification and serial fresh-store validation,
   using the production C++ key/ring oracle, complete route fingerprints and
   fail-closed archive/audit/cleanup gates; keep production policies unchanged.

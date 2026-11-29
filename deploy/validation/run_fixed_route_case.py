@@ -21,18 +21,34 @@ import qualify_disk_routes as qualifier
 import run_runtime_matrix as runtime
 
 
-def config(policy,ram,coalescer):
+def config(policy,ram,coalescer,*,protect_sec=None):
     if policy not in ('legacy','lifetime') or type(ram) is not bool or type(coalescer) is not bool:
         raise ValueError('one explicit policy/RAM/coalescer combination required')
-    return dict(case_id=0,route='class-pressure',policy=policy,max_reads=2 if policy=='lifetime' else None,
-                ram=ram,coalescer=coalescer,state='not_attempted')
+    if protect_sec is not None and (policy!='lifetime' or type(protect_sec) is not int or protect_sec not in (15,60,180)):
+        raise ValueError('protect_sec override requires lifetime and exactly 15, 60 or 180 seconds')
+    row=dict(case_id=0,route='class-pressure',policy=policy,max_reads=2 if policy=='lifetime' else None,
+             ram=ram,coalescer=coalescer,state='not_attempted')
+    if protect_sec is not None:
+        row.update(protect_sec=protect_sec,
+            protect_sec_scope='P also changes the first-early-read cutoff; not an isolated BOOST experiment')
+    return row
 
 
 def environment(row):
-    env=runtime.environment(row);env['DFKV_DISK_HASH_WEIGHT']='10';return env
+    env=runtime.environment(row);env['DFKV_DISK_HASH_WEIGHT']='10'
+    if 'protect_sec' in row:env['DFKV_SLAB_PROTECT_SEC']=str(row['protect_sec'])
+    return env
 
 
 def check_startup(text,row):
+    if 'protect_sec' in row:
+        pattern=r'(\bDFKV_SLAB_PROTECT_SEC\s*=\s*)(\S+)(\s+\([^\n]*\))'
+        matches=list(re.finditer(pattern,text))
+        if len(matches)!=1 or matches[0].group(2)!=str(row['protect_sec']):
+            raise ValueError('effective protection period does not match the frozen override')
+        # The shared oracle expects P=180. Canonicalize only after proving the
+        # explicit value exactly once; all its other startup checks still run.
+        text=re.sub(pattern,lambda match:match.group(1)+'180'+match.group(3),text)
     runtime.check_startup(text,row)
     if re.findall(r'\bDFKV_DISK_HASH_WEIGHT\s*=\s*(\S+)\s+\([^\n]*\)',text)!=['10']:
         raise ValueError('effective disk hash weight must be exactly 10')
@@ -59,8 +75,8 @@ def _tools():
     return dict(runtime._tools(),**runtime.mixed._hashes(paths))
 
 
-def run(build,dirs,output,case_id,plan_path,routes_path,registration,*,policy,ram,coalescer,qualification=False):
-    row=config(policy,ram,coalescer)
+def run(build,dirs,output,case_id,plan_path,routes_path,registration,*,policy,ram,coalescer,qualification=False,protect_sec=None):
+    row=config(policy,ram,coalescer,protect_sec=protect_sec)
     if type(case_id) is not str or re.fullmatch(r'[A-Za-z0-9_-]{1,64}',case_id) is None or type(qualification) is not bool:
         raise ValueError('invalid case ID/qualification mode')
     if len(dirs)!=3 or any(',' in str(path) for path in dirs):raise ValueError('three fixed dirs required')
@@ -225,15 +241,18 @@ def main(argv=None):
     parser.add_argument('--case-id');parser.add_argument('--policy',choices=('legacy','lifetime'))
     parser.add_argument('--ram',choices=('on','off'));parser.add_argument('--coalescer',choices=('on','off'))
     parser.add_argument('--qualification',action='store_true')
+    parser.add_argument('--protect-sec',type=int,choices=(15,60,180))
     args=parser.parse_args(argv)
     if args.client_qualification:
+        if args.protect_sec is not None:parser.error('--protect-sec belongs to the server case, not the qualification client')
         plan=runtime.workload.load(args.plan);manifest=runtime.workload.load(args.routes)
         report=qualifier.qualify(args.build/'libdfkv.so','n=127.0.0.1:12001',plan,manifest,args.output,routes_directory=args.routes.parent)
         return 0 if report['passed'] else 1
     if any(value is None for value in (args.dir,args.registration,args.case_id,args.policy,args.ram,args.coalescer)):
         parser.error('single case requires dirs, registration, case ID and explicit policy/RAM/coalescer')
     result=run(args.build,args.dir,args.output,args.case_id,args.plan,args.routes,args.registration,
-        policy=args.policy,ram=args.ram=='on',coalescer=args.coalescer=='on',qualification=args.qualification)
+        policy=args.policy,ram=args.ram=='on',coalescer=args.coalescer=='on',qualification=args.qualification,
+        protect_sec=args.protect_sec)
     summary=dict(passed=result['passed'],output=str(args.output),route_fingerprint=result['route_fingerprint'])
     if not result['passed']:summary.update(_failure_diagnostics(result,args.output))
     print(json.dumps(summary),flush=True)

@@ -1,5 +1,5 @@
 """Single-case fixed routing contracts, without native cache pressure."""
-from contextlib import ExitStack, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 import io
 import json
 import os
@@ -25,6 +25,40 @@ class FixedCaseTest(unittest.TestCase):
         with self.assertRaises(ValueError):runner.check_startup(text.replace('WEIGHT = 10','WEIGHT = 11'),row)
         for args in [('other',True,False),('legacy',1,False),('legacy',False,None)]:
             with self.assertRaises(ValueError):runner.config(*args)
+    def test_default_protection_preserves_existing_config(self):
+        for policy in ('legacy','lifetime'):
+            row=runner.config(policy,False,False)
+            self.assertEqual(row,runner.config(policy,False,False,protect_sec=None))
+            self.assertNotIn('protect_sec',row)
+            self.assertNotIn('protect_sec_scope',row)
+            original=runner.runtime.environment(row);original['DFKV_DISK_HASH_WEIGHT']='10'
+            self.assertEqual(runner.environment(row),original)
+    def test_bounded_protection_override_and_environment(self):
+        for seconds in (15,60,180):
+            with self.subTest(seconds=seconds):
+                row=runner.config('lifetime',False,False,protect_sec=seconds)
+                self.assertEqual(row['protect_sec'],seconds)
+                self.assertIn('first-early-read cutoff',row['protect_sec_scope'])
+                self.assertEqual(runner.environment(row)['DFKV_SLAB_PROTECT_SEC'],str(seconds))
+                original=runner.environment(runner.config('lifetime',False,False))
+                original['DFKV_SLAB_PROTECT_SEC']=str(seconds)
+                self.assertEqual(runner.environment(row),original)
+        for seconds in (True,False,0,1,14,16,59,61,181,'60',60.0):
+            with self.subTest(invalid=seconds),self.assertRaises(ValueError):
+                runner.config('lifetime',False,False,protect_sec=seconds)
+        for seconds in (15,60,180):
+            with self.assertRaises(ValueError):runner.config('legacy',False,False,protect_sec=seconds)
+    def test_override_startup_proves_selected_value_and_all_other_fields(self):
+        for seconds in (15,60,180):
+            row=runner.config('lifetime',False,False,protect_sec=seconds)
+            text=startup(row)+'\nDFKV_DISK_HASH_WEIGHT = 10 (fixture)'
+            text=text.replace('DFKV_SLAB_PROTECT_SEC = 180','DFKV_SLAB_PROTECT_SEC = '+str(seconds))
+            runner.check_startup(text,row)
+            for changed in (text.replace('DFKV_SLAB_PROTECT_SEC = '+str(seconds),'DFKV_SLAB_PROTECT_SEC = 99'),
+                            text+'\nDFKV_SLAB_PROTECT_SEC = '+str(seconds)+' (duplicate)',
+                            '\n'.join(line for line in text.splitlines() if 'DFKV_SLAB_PROTECT_SEC' not in line),
+                            text.replace('DFKV_SLAB_LIFE_MAX_READS = 2','DFKV_SLAB_LIFE_MAX_READS = 4')):
+                with self.assertRaises(ValueError):runner.check_startup(changed,row)
     def test_no_tag_or_output_in_business_client_namespace(self):
         a=runner.measurement_command(Path('/build'),Path('/out-A'))
         b=runner.measurement_command(Path('/build'),Path('/out-B'))
@@ -40,13 +74,15 @@ class FixedCaseTest(unittest.TestCase):
     def test_bad_arguments_never_start_server(self):
         with mock.patch.object(runner.subprocess,'Popen') as child:
             with self.assertRaises(ValueError):runner.run('/build',[], '/out','bad/id', '/plan','/route','/reg',policy='legacy',ram=False,coalescer=False)
+            with self.assertRaises(ValueError):runner.run('/build',[], '/out','case', '/plan','/route','/reg',policy='legacy',ram=False,coalescer=False,protect_sec=60)
             child.assert_not_called()
 
-    def fake_case(self,*,client_timeout=False,server_exit=False):
+    def fake_case(self,*,client_timeout=False,server_exit=False,policy='legacy',protect_sec=None):
         temporary=tempfile.TemporaryDirectory();self.addCleanup(temporary.cleanup);root=Path(temporary.name)
         build=root/'build';build.mkdir()
         server=build/'dfkv_server'
-        server.write_text('#!/usr/bin/env python3\nimport signal,sys,time\nsignal.signal(signal.SIGTERM,lambda *_:sys.exit(0))\n'+
+        server.write_text('#!/usr/bin/env python3\nimport os,signal,sys,time\nsignal.signal(signal.SIGTERM,lambda *_:sys.exit(0))\n'+
+            'print("received protection="+os.environ.get("DFKV_SLAB_PROTECT_SEC","unset"),flush=True)\n'+
             ('sys.exit(7)\n' if server_exit else 'while True:time.sleep(.1)\n'))
         server.chmod(0o755)
         for name in ('libdfkv.so','dfkv_disk_route_probe'):(build/name).write_text('test binary only')
@@ -82,7 +118,7 @@ class FixedCaseTest(unittest.TestCase):
         with ExitStack() as stack:
             for owner,name,kwargs in patches:stack.enter_context(mock.patch.object(owner,name,**kwargs))
             result=runner.run(build,dirs,output,'fixture',plan_path,source/'routes.json',registration,
-                policy='legacy',ram=False,coalescer=False,qualification=True)
+                policy=policy,ram=False,coalescer=False,qualification=True,protect_sec=protect_sec)
         return result,dirs,output,registration
 
     def test_real_owned_fake_server_and_client_success_reap(self):
@@ -108,20 +144,49 @@ class FixedCaseTest(unittest.TestCase):
         self.assertTrue(all(p.is_dir() for p in dirs))
         self.assertEqual(json.loads((registration/'state.json').read_text())['status'],'failed')
 
+    def test_actual_child_receives_override_and_frozen_case_records_it(self):
+        result,dirs,output,registration=self.fake_case(policy='lifetime',protect_sec=60)
+        self.assertTrue(result['passed'],result)
+        frozen=json.loads((output/'frozen-case.json').read_text())
+        self.assertEqual(frozen['cases'][0]['protect_sec'],60)
+        self.assertIn('not an isolated BOOST experiment',frozen['cases'][0]['protect_sec_scope'])
+        self.assertEqual(frozen['cases'][0]['environment']['DFKV_SLAB_PROTECT_SEC'],'60')
+        self.assertIn('received protection=60',(output/'server.log').read_text())
+        self.assertTrue(result['server_reaped']);self.assertTrue(result['client_process']['reaped'])
+
     def test_early_nonzero_fake_server_is_not_success(self):
         result,dirs,output,registration=self.fake_case(server_exit=True)
         self.assertFalse(result['passed']);self.assertTrue(result['server_reaped'])
         self.assertEqual(result['server_exit'],7)
         self.assertTrue(all(p.is_dir() for p in dirs))
 
-    def cli(self,output,result):
+    def cli(self,output,result,*,extra=(),policy='legacy'):
         args=['--build','/fixture-build','--plan','/fixture-plan','--routes','/fixture-routes',
             '--output',str(output),'--registration','/fixture-registration','--case-id','fixture',
-            '--policy','legacy','--ram','off','--coalescer','off',
+            '--policy',policy,'--ram','off','--coalescer','off',
             '--dir','/fixture-disk1','--dir','/fixture-disk2','--dir','/fixture-disk3']
+        args.extend(extra)
         stream=io.StringIO()
-        with mock.patch.object(runner,'run',return_value=result),redirect_stdout(stream):code=runner.main(args)
+        with mock.patch.object(runner,'run',return_value=result) as run,redirect_stdout(stream):code=runner.main(args)
+        self.assertEqual(run.call_args.kwargs['protect_sec'],int(extra[1]) if extra else None)
         return code,json.loads(stream.getvalue())
+
+    def test_cli_passes_explicit_override_and_rejects_out_of_range(self):
+        code,summary=self.cli(Path('/not-needed'),dict(passed=True,route_fingerprint='a'*64),
+            extra=('--protect-sec','60'),policy='lifetime')
+        self.assertEqual(code,0);self.assertTrue(summary['passed'])
+        with mock.patch.object(runner,'run') as run,redirect_stdout(io.StringIO()),redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as error:
+                runner.main(['--build','/build','--plan','/plan','--routes','/routes','--output','/out',
+                             '--protect-sec','61'])
+        self.assertEqual(error.exception.code,2);run.assert_not_called()
+
+    def test_qualification_client_rejects_server_override_before_loading(self):
+        with mock.patch.object(runner.runtime.workload,'load') as load,redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as error:
+                runner.main(['--build','/build','--plan','/plan','--routes','/routes','--output','/out',
+                             '--client-qualification','--protect-sec','60'])
+        self.assertEqual(error.exception.code,2);load.assert_not_called()
 
     def test_failed_cli_has_bounded_errors_and_two_log_tails(self):
         with tempfile.TemporaryDirectory() as directory:

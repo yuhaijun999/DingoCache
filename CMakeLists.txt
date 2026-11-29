@@ -302,6 +302,11 @@ if(DFKV_BUILD_TESTS)
               -s ${CMAKE_CURRENT_SOURCE_DIR}/test/python
               -p test_prefix_delayed.py)
     set_tests_properties(python_prefix_delayed PROPERTIES TIMEOUT 60)
+    add_test(NAME python_prefix_attribution
+      COMMAND ${PYTHON3} -m unittest discover
+              -s ${CMAKE_CURRENT_SOURCE_DIR}/test/python
+              -p test_prefix_attribution.py)
+    set_tests_properties(python_prefix_attribution PROPERTIES TIMEOUT 60)
     add_test(NAME python_prefix_delayed_runner
       COMMAND ${PYTHON3} -m unittest discover
               -s ${CMAKE_CURRENT_SOURCE_DIR}/test/python
