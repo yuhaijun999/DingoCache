@@ -64,7 +64,7 @@ class DelayedTest(unittest.TestCase):
         plan=self.plan()
         self.assertEqual(plan,self.plan())
         delayed.validate(plan)
-        for field,value in [('steps',True),('arrival_batch',23),('delays_sec',[1,1,2]),('interval_sec',2)]:
+        for field,value in [('steps',True),('arrival_batch',23),('delays_sec',[1,1,2]),('interval_sec',9)]:
             with self.assertRaises(ValueError):
                 self.plan(**{field:value})
         altered=copy.deepcopy(plan)
@@ -571,6 +571,124 @@ class DueFirstTest(unittest.TestCase):
             self.assertEqual(failed['failure']['reason'], 'native_failure')
             self.assertEqual(failed['summary']['planned_requests'], 27)
             self.assertEqual(failed['summary']['enrolled_chains'], 0)
+
+
+class SparseArrivalTest(unittest.TestCase):
+    run_plan = DelayedTest.run_plan
+
+    def plan(self, **kwargs):
+        return delayed.generate(**dict(dict(prefill=24, steps=4, interval_sec=8,
+            arrival_batch=64, delays_sec=[1, 3, 7], hot_interval_sec=5,
+            sizes=[4096], due_first=True), **kwargs))
+
+    def test_sparse_arrival_keeps_one_second_due_and_five_second_hot_clocks(self):
+        for interval in (2, 4, 8):
+            for due_first in (False, True):
+                with self.subTest(interval=interval, due_first=due_first):
+                    plan, report, _ = self.run_plan(self.plan(interval_sec=interval, due_first=due_first))
+                    self.assertTrue(report['passed'], report['failure'])
+                    summary = delayed.check(plan, report)
+                    duration = 4 * interval
+                    start = report['measurement_started_ns']
+                    ticks = [row for row in report['controls'] if row['kind'] == 'tick']
+                    self.assertEqual([row['index'] for row in ticks], list(range(duration)))
+                    self.assertEqual([row['target_ns'] - start for row in ticks],
+                                     [second * delayed.NS for second in range(duration)])
+                    self.assertEqual(report['cutoff_ns'] - start, duration * delayed.NS)
+                    arrivals = [event for event in report['events'] if event['kind'] == 'arrival']
+                    self.assertEqual(len(arrivals), 4)
+                    self.assertEqual([event['ids'][0] for event in arrivals], [24, 88, 152, 216])
+                    for row, event in enumerate(arrivals):
+                        lateness = event['started_ns'] - start - row * interval * delayed.NS
+                        self.assertGreaterEqual(lateness, 0)
+                        self.assertLess(lateness, 100000)
+                    hot = [row for row in report['requests'] if row['kind'] == 'hot-long']
+                    self.assertEqual([row['step'] for row in hot], list(range(0, duration, 5)))
+                    for row in hot:
+                        self.assertLess(abs(row['started_ns'] - start - row['step'] * delayed.NS), 100000)
+                    for row in report['requests']:
+                        if row['kind'] == 'delayed' and row['state'] == 'completed':
+                            self.assertGreaterEqual(row['age_ns'], row['delay_sec'] * delayed.NS)
+                            self.assertLessEqual(row['age_ns'], (row['delay_sec'] + 2) * delayed.NS)
+                    self.assertEqual(summary['planned_requests'], 12 + 3 * len(hot))
+                    self.assertEqual(summary['planned_chains'], 12)
+                    self.assertEqual(summary['arrival_batches_acked'], 4)
+                    self.assertEqual(summary['by_kind']['delayed']['not_attempted'], 0)
+                    for delay in (1, 3, 7):
+                        expected = sum(step * interval + delay < duration for step in range(4))
+                        self.assertEqual(summary['by_delay'][str(delay)]['completed'], expected)
+                        self.assertEqual(summary['by_delay'][str(delay)]['censored'], 4 - expected)
+
+    def test_duration_bound_and_rehashed_sparse_tamper(self):
+        for interval in (True, 0, 9, 1.0, '2'):
+            with self.subTest(interval=interval), self.assertRaises(ValueError):
+                self.plan(interval_sec=interval)
+        self.plan(steps=225, interval_sec=8)
+        with self.assertRaises(ValueError):
+            self.plan(steps=226, interval_sec=8)
+        plan, report, _ = self.run_plan()
+        for change in (lambda r: r['controls'][2].update(target_ns=0),
+                       lambda r: r['summary']['by_kind']['hot-long'].update(planned=1),
+                       lambda r: next(row for row in r['requests'] if row['kind'] == 'hot-long').update(step=1)):
+            altered = copy.deepcopy(report)
+            change(altered)
+            with self.assertRaises(ValueError):
+                delayed.check(plan, _seal(altered))
+
+    def test_sparse_scheduler_gap_aborts_without_skipping_arrivals(self):
+        clock = Clock()
+        backend = Backend(clock)
+        plan = self.plan()
+        def late_sleep(seconds):
+            clock.now += round((seconds + 4) * delayed.NS)
+        report = delayed.replay(plan, backend, clock=clock.clock, sleep=late_sleep)
+        self.assertFalse(report['passed'])
+        self.assertEqual(report['failure']['reason'], 'arrival_deadline')
+        summary = delayed.check(plan, report)
+        self.assertEqual(summary['arrival_batches_acked'], 1)
+        self.assertEqual(summary['planned_chains'], 12)
+        self.assertEqual(summary['by_kind']['hot-long']['planned'], 7)
+        self.assertGreater(summary['by_kind']['hot-long']['not_attempted'], 0)
+
+    def test_full_1800_second_sparse_pressure_has_all_delays_and_fixed_denominators(self):
+        plan, report, _ = self.run_plan(self.plan(steps=225, interval_sec=8,
+            delays_sec=[45,185,600]), capacity=24)
+        self.assertTrue(report['passed'], report['failure'])
+        summary = delayed.check(plan, report)
+        self.assertEqual(report['cutoff_ns'] - report['measurement_started_ns'], 1800 * delayed.NS)
+        self.assertEqual(summary['arrival_batches_acked'], 225)
+        self.assertEqual(summary['planned_requests'], 1755)
+        self.assertEqual(summary['by_kind']['hot-long']['planned'], 360)
+        for delay, completed in ((45,220),(185,202),(600,150)):
+            self.assertEqual(summary['by_delay'][str(delay)]['completed'], completed)
+            self.assertEqual(summary['by_delay'][str(delay)]['censored'], 225-completed)
+        self.assertEqual([row['planned'] for row in summary['by_enrollment_window'].values()],
+                         [294,291,294,291,294,291])
+        self.assertLess(len(delayed.encode(report)), delayed.MAX_FILE_BYTES)
+
+    def test_actual_monotonic_sparse_schedule_with_fake_backend(self):
+        # Real wall-clock scheduling, still no native client, VM or service.
+        plan = self.plan(steps=2, interval_sec=2, hot_interval_sec=1,
+                         delays_sec=[1,2,3])
+        backend = Backend(Clock())
+        report = delayed.replay(plan, backend)
+        self.assertTrue(report['passed'], report['failure'])
+        summary = delayed.check(plan, report)
+        self.assertEqual(summary['arrival_batches_acked'], 2)
+        self.assertEqual(summary['by_kind']['hot-long']['completed'], 4)
+        self.assertEqual(report['cutoff_ns'] - report['measurement_started_ns'], 4 * delayed.NS)
+        self.assertGreaterEqual(report['controls'][-1]['time_ns'], report['cutoff_ns'])
+        self.assertLessEqual(report['controls'][-1]['time_ns'], report['cutoff_ns'] + 2*delayed.NS)
+
+    def test_sparse_hot_and_delayed_enrollment_bins_use_their_own_time_units(self):
+        plan, report, _ = self.run_plan(self.plan(steps=76, interval_sec=8, hot_interval_sec=5))
+        self.assertTrue(report['passed'], report['failure'])
+        summary = delayed.check(plan, report)
+        bins = summary['by_enrollment_window']
+        self.assertEqual(set(bins), {'0', '300', '600'})
+        self.assertEqual([bins[key]['planned'] for key in ('0', '300', '600')],
+                         [38 * 3 + 60 * 3, 37 * 3 + 60 * 3, 1 * 3 + 2 * 3])
+        self.assertEqual(sum(row['planned'] for row in bins.values()), summary['planned_requests'])
 
 
 if __name__=='__main__':

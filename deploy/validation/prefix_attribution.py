@@ -16,8 +16,8 @@ from eviction_trace import encode
 
 
 def analyze(plan, report, *, window_sec=180):
-    if type(window_sec) is not int or window_sec not in (15, 60, 180):
-        raise ValueError('analysis window must be 15, 60 or 180 seconds')
+    if type(window_sec) is not int or window_sec not in (15, 30, 60, 180):
+        raise ValueError('analysis window must be 15, 30, 60 or 180 seconds')
     summary = workload.check(plan, report)
     if report.get('passed') is not True:
         raise ValueError('failed/unknown ledger is not an attribution sample')
@@ -119,7 +119,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--plan', type=Path, required=True)
     parser.add_argument('--report', type=Path, required=True)
-    parser.add_argument('--window-sec', type=int, choices=(15, 60, 180), default=180)
+    parser.add_argument('--window-sec', type=int, choices=(15, 30, 60, 180), default=180)
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args(argv)
     result = analyze(workload.load(args.plan), workload.load(args.report), window_sec=args.window_sec)

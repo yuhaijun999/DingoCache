@@ -55,6 +55,23 @@ class AttributionTest(unittest.TestCase):
         for a, b in zip(short['first_breaks'], long['first_breaks']):
             self.assertLessEqual(a['recent_logical_ack_objects'], b['recent_logical_ack_objects'])
 
+    def test_p30_window_preserves_ledger_and_business_denominator(self):
+        plan, report, backend = self.sample(capacity=24)
+        before = copy.deepcopy(report)
+        calls = backend.calls
+        short = attribution.analyze(plan, report, window_sec=15)
+        middle = attribution.analyze(plan, report, window_sec=30)
+        long = attribution.analyze(plan, report, window_sec=60)
+        self.assertEqual(middle['analysis_window_sec'], 30)
+        self.assertEqual(short['groups'], middle['groups'])
+        self.assertEqual(middle['groups'], long['groups'])
+        self.assertEqual(middle['planned_states'], long['planned_states'])
+        for a, b, c in zip(short['first_breaks'], middle['first_breaks'], long['first_breaks']):
+            self.assertLessEqual(a['recent_logical_ack_objects'], b['recent_logical_ack_objects'])
+            self.assertLessEqual(b['recent_logical_ack_objects'], c['recent_logical_ack_objects'])
+        self.assertEqual(report, before)
+        self.assertEqual(backend.calls, calls)
+
     def test_failed_and_tampered_ledgers_rejected(self):
         plan, report, _ = self.sample(fail=('put', 1))
         with self.assertRaises(ValueError):

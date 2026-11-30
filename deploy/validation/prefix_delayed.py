@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """ACK-aged RDMA prefix diagnostic. Not engine adoption, TTFT or formal A/B.
 
-Absolute one-second arrival slots are not caught up or silently dropped. Batch
+Absolute one-second scheduler ticks are never caught up or silently dropped.
+Arrivals use bounded 1..8 second intervals; reuse and hot clocks stay in seconds. Batch
 ACK time is a conservative chain-ready upper bound, not a device commit time.
 The external supervisor owns disk ACK, thermal safety, stores and process limits.
 """
@@ -33,10 +34,12 @@ def generate(**kwargs):
         raise ValueError('due_first must be an explicit v2 boolean')
     config = dict(DEFAULTS, **kwargs)
     for name, low, high in [('seed',0,2**64-1),('prefill',12,12288),('steps',1,1800),
-                            ('interval_sec',1,1),('arrival_batch',24,128),
+                            ('interval_sec',1,8),('arrival_batch',24,128),
                             ('chain_length',8,8),('hot_interval_sec',1,30),
                             ('length',1,4096),('max_lateness_sec',1,5)]:
         _integer(config[name],name,low,high)
+    if config['steps']*config['interval_sec']>1800:
+        raise ValueError('measurement duration must not exceed 1800 seconds')
     delays=config['delays_sec']
     if (type(delays) is not list or len(delays)!=3 or
             any(type(value) is not int or not 1<=value<=600 for value in delays) or
@@ -216,9 +219,12 @@ def _execute(plan,invoke,schedule,transport):
         if failed is None:
             start=control('start',None,0)
             cutoff=start+config['steps']*config['interval_sec']*NS
-            for step in range(config['steps']):
-                target=start+step*config['interval_sec']*NS
-                now=control('tick',step,target)
+            # Keep reuse and hot cadence independent of sparse arrivals. A hot
+            # request's step is its second offset; delayed step is its cohort.
+            for tick in range(config['steps']*config['interval_sec']):
+                step=tick//config['interval_sec']
+                target=start+tick*NS
+                now=control('tick',tick,target)
                 if now>target+config['max_lateness_sec']*NS or now>=cutoff:
                     failed=dict(reason='arrival_deadline',step=step)
                     break
@@ -230,19 +236,24 @@ def _execute(plan,invoke,schedule,transport):
                     if now>target+config['max_lateness_sec']*NS or now>=cutoff:
                         failed=dict(reason='arrival_deadline',step=step)
                         break
-                first=config['prefill']+step*config['arrival_batch']
-                event=call('put',range(first,first+config['arrival_batch']),'arrival')
-                if failed is not None:
-                    break
-                for group,delay in enumerate(config['delays_sec']):
-                    enrolled[(step,delay)]=dict(ids=list(range(first+group*8,first+(group+1)*8)),
-                                              ack=event['finished_ns'],delay=delay,done=False)
-                due(event['finished_ns'])
-                if failed is not None:
-                    break
-                if step%config['hot_interval_sec']==0:
+                if tick%config['interval_sec']==0:
+                    first=config['prefill']+step*config['arrival_batch']
+                    event=call('put',range(first,first+config['arrival_batch']),'arrival')
+                    if failed is not None:
+                        break
+                    for group,delay in enumerate(config['delays_sec']):
+                        enrolled[(step,delay)]=dict(ids=list(range(first+group*8,first+(group+1)*8)),
+                                                  ack=event['finished_ns'],delay=delay,done=False)
+                    due(event['finished_ns'])
+                    if failed is not None:
+                        break
+                elif not due_first:
+                    due(now)
+                    if failed is not None:
+                        break
+                if tick%config['hot_interval_sec']==0:
                     for ids,kind in ((list(range(8)),'hot-long'),([0,1,2,3,8,9,10,11],'hot-branch'),(list(range(2)),'hot-short')):
-                        request(ids,kind,step)
+                        request(ids,kind,tick)
                         if failed is not None:
                             break
                 if failed is not None:
@@ -271,7 +282,7 @@ def _execute(plan,invoke,schedule,transport):
                                  target_tokens=sum(object_for(plan,index)['tokens'] for index in range(first,first+8)),
                                  usable_tokens=None,confirmed_prefix_tokens=0,refill_put_acks=0,refill_payload_bytes=0))
     existing={(row['step'],row['kind']) for row in requests}
-    for step in range(0,config['steps'],config['hot_interval_sec']):
+    for step in range(0,config['steps']*config['interval_sec'],config['hot_interval_sec']):
         for ids,kind in ((list(range(8)),'hot-long'),([0,1,2,3,8,9,10,11],'hot-branch'),(list(range(2)),'hot-short')):
             if (step,kind) not in existing:
                 requests.append(dict(kind=kind,step=step,state='not_attempted',object_ids=ids,
@@ -328,7 +339,7 @@ def _execute(plan,invoke,schedule,transport):
         # and unattempted work. They are not completion-time or latency windows.
         summary['enrollment_window_sec']=300
         summary['by_enrollment_window']={str(second):summarize([row for row in business
-                                         if second<=row['step']*config['interval_sec']<second+300])
+                                         if second<=row['step']*(config['interval_sec'] if row['kind']=='delayed' else 1)<second+300])
                                          for second in range(0,config['steps']*config['interval_sec'],300)}
     return _seal(dict(schema='dfkv-prefix-delayed-ledger-v2' if mixed else 'dfkv-prefix-delayed-ledger-v1',plan_sha256=plan['sha256'],
                       transport=transport,passed=failed is None,failure=failed,

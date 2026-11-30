@@ -24,8 +24,8 @@ import run_runtime_matrix as runtime
 def config(policy,ram,coalescer,*,protect_sec=None):
     if policy not in ('legacy','lifetime') or type(ram) is not bool or type(coalescer) is not bool:
         raise ValueError('one explicit policy/RAM/coalescer combination required')
-    if protect_sec is not None and (policy!='lifetime' or type(protect_sec) is not int or protect_sec not in (15,60,180)):
-        raise ValueError('protect_sec override requires lifetime and exactly 15, 60 or 180 seconds')
+    if protect_sec is not None and (policy!='lifetime' or type(protect_sec) is not int or protect_sec not in (15,30,60,180)):
+        raise ValueError('protect_sec override requires lifetime and exactly 15, 30, 60 or 180 seconds')
     row=dict(case_id=0,route='class-pressure',policy=policy,max_reads=2 if policy=='lifetime' else None,
              ram=ram,coalescer=coalescer,state='not_attempted')
     if protect_sec is not None:
@@ -131,7 +131,7 @@ def run(build,dirs,output,case_id,plan_path,routes_path,registration,*,policy,ra
         if qualification:
             client=[sys.executable,str(Path(__file__)),'--client-qualification','--build',str(build),
                     '--plan',str(local_plan),'--routes',str(route_dir/'routes.json'),'--output',str(output/'client')]
-        timeout=120 if qualification else document['config']['steps']+300
+        timeout=120 if qualification else document['config']['steps']*document['config']['interval_sec']+300
         row.update(state='running',command=command,client_command=client,client_timeout_sec=timeout)
         server=None;sampler=None
         try:
@@ -241,7 +241,7 @@ def main(argv=None):
     parser.add_argument('--case-id');parser.add_argument('--policy',choices=('legacy','lifetime'))
     parser.add_argument('--ram',choices=('on','off'));parser.add_argument('--coalescer',choices=('on','off'))
     parser.add_argument('--qualification',action='store_true')
-    parser.add_argument('--protect-sec',type=int,choices=(15,60,180))
+    parser.add_argument('--protect-sec',type=int,choices=(15,30,60,180))
     args=parser.parse_args(argv)
     if args.client_qualification:
         if args.protect_sec is not None:parser.error('--protect-sec belongs to the server case, not the qualification client')

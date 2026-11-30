@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Extend prefix diagnostics with bounded sparse arrivals, independent one-second
+  reuse/five-second hot scheduling and an explicit P30 comparison; preserve
+  existing default traces and budget client timeouts by actual duration.
+
 - Add offline prefix first-break attribution, controlled allocator victim tests
   and explicit bounded protection-window diagnostics; distinguish observed
   misses from unobserved suffix residency and keep production rules unchanged.

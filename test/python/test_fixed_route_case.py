@@ -34,7 +34,7 @@ class FixedCaseTest(unittest.TestCase):
             original=runner.runtime.environment(row);original['DFKV_DISK_HASH_WEIGHT']='10'
             self.assertEqual(runner.environment(row),original)
     def test_bounded_protection_override_and_environment(self):
-        for seconds in (15,60,180):
+        for seconds in (15,30,60,180):
             with self.subTest(seconds=seconds):
                 row=runner.config('lifetime',False,False,protect_sec=seconds)
                 self.assertEqual(row['protect_sec'],seconds)
@@ -46,10 +46,10 @@ class FixedCaseTest(unittest.TestCase):
         for seconds in (True,False,0,1,14,16,59,61,181,'60',60.0):
             with self.subTest(invalid=seconds),self.assertRaises(ValueError):
                 runner.config('lifetime',False,False,protect_sec=seconds)
-        for seconds in (15,60,180):
+        for seconds in (15,30,60,180):
             with self.assertRaises(ValueError):runner.config('legacy',False,False,protect_sec=seconds)
     def test_override_startup_proves_selected_value_and_all_other_fields(self):
-        for seconds in (15,60,180):
+        for seconds in (15,30,60,180):
             row=runner.config('lifetime',False,False,protect_sec=seconds)
             text=startup(row)+'\nDFKV_DISK_HASH_WEIGHT = 10 (fixture)'
             text=text.replace('DFKV_SLAB_PROTECT_SEC = 180','DFKV_SLAB_PROTECT_SEC = '+str(seconds))
@@ -77,7 +77,7 @@ class FixedCaseTest(unittest.TestCase):
             with self.assertRaises(ValueError):runner.run('/build',[], '/out','case', '/plan','/route','/reg',policy='legacy',ram=False,coalescer=False,protect_sec=60)
             child.assert_not_called()
 
-    def fake_case(self,*,client_timeout=False,server_exit=False,policy='legacy',protect_sec=None):
+    def fake_case(self,*,client_timeout=False,server_exit=False,policy='legacy',protect_sec=None,qualification=True,interval_sec=1):
         temporary=tempfile.TemporaryDirectory();self.addCleanup(temporary.cleanup);root=Path(temporary.name)
         build=root/'build';build.mkdir()
         server=build/'dfkv_server'
@@ -90,7 +90,7 @@ class FixedCaseTest(unittest.TestCase):
         for index in range(3):
             parent=root/str(index);parent.mkdir();dirs.append(parent/'fixed')
         output=root/'out';registration=root/'registration';source=root/'route';source.mkdir()
-        plan=runner.runtime.workload.generate(sizes=[4096,1048577],due_first=True,prefill=12,steps=1,arrival_batch=24,delays_sec=[1,2,3])
+        plan=runner.runtime.workload.generate(sizes=[4096,1048577],due_first=True,prefill=12,steps=1,interval_sec=interval_sec,arrival_batch=24,delays_sec=[1,2,3])
         plan_path=root/'plan.json';plan_path.write_text(json.dumps(plan))
         manifest=dict(route_fingerprint='a'*64)
         for name in ('routes.json','identities.jsonl','routes.bin','oracle.stdout','oracle.stderr'):
@@ -100,6 +100,7 @@ class FixedCaseTest(unittest.TestCase):
         report=dict(passed=True,transport='rdma',qualification_only=True,business_requests=0,
                     puts=[dict(object_id=i) for i in range(9)],client_closed=True,route_fingerprint='a'*64)
         def client(command,env,log,sampler,**kwargs):
+            self.assertEqual(kwargs['timeout'],120 if qualification else interval_sec+300)
             if client_timeout:code='import time;time.sleep(10)'
             else:
                 code='import json,pathlib,time;time.sleep(.3);p=pathlib.Path('+repr(str(output/'client'))+');p.mkdir();(p/"report.json").write_text('+repr(json.dumps(report))+')'
@@ -115,10 +116,14 @@ class FixedCaseTest(unittest.TestCase):
             (runner.runtime.matrix_resources,'snapshot',dict(return_value={})),
             (runner.runtime.mixed,'run_client',dict(side_effect=client)),
             (runner.runtime.quick,'check_ports',dict(return_value=None))]
+        if not qualification:
+            patches.extend([(runner.runtime.workload,'check',dict(return_value={})),
+                (runner.runtime,'check_admissions',dict(return_value={})),
+                (runner.runtime,'check_metrics',dict(return_value={}))])
         with ExitStack() as stack:
             for owner,name,kwargs in patches:stack.enter_context(mock.patch.object(owner,name,**kwargs))
             result=runner.run(build,dirs,output,'fixture',plan_path,source/'routes.json',registration,
-                policy=policy,ram=False,coalescer=False,qualification=True,protect_sec=protect_sec)
+                policy=policy,ram=False,coalescer=False,qualification=qualification,protect_sec=protect_sec)
         return result,dirs,output,registration
 
     def test_real_owned_fake_server_and_client_success_reap(self):
@@ -153,6 +158,16 @@ class FixedCaseTest(unittest.TestCase):
         self.assertEqual(frozen['cases'][0]['environment']['DFKV_SLAB_PROTECT_SEC'],'60')
         self.assertIn('received protection=60',(output/'server.log').read_text())
         self.assertTrue(result['server_reaped']);self.assertTrue(result['client_process']['reaped'])
+
+    def test_sparse_measurement_child_budget_uses_duration_and_receives_p30(self):
+        # This exercises real process creation/reaping, not cache business results.
+        result,dirs,output,registration=self.fake_case(policy='lifetime',protect_sec=30,
+            qualification=False,interval_sec=8)
+        self.assertTrue(result['passed'],result)
+        self.assertEqual(result['cases'][0]['client_timeout_sec'],308)
+        self.assertIn('received protection=30',(output/'server.log').read_text())
+        self.assertTrue(result['server_reaped']);self.assertTrue(result['client_process']['reaped'])
+        self.assertEqual(json.loads((output/'plan.json').read_text())['config']['interval_sec'],8)
 
     def test_early_nonzero_fake_server_is_not_success(self):
         result,dirs,output,registration=self.fake_case(server_exit=True)
