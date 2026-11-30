@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add opt-in repeated new-prefix diagnostics with absolute per-round schedules,
+  single-read controls, refill-history accounting and complete planned-round
+  denominators; preserve existing default traces and production eviction rules.
+
 - Extend prefix diagnostics with bounded sparse arrivals, independent one-second
   reuse/five-second hot scheduling and an explicit P30 comparison; preserve
   existing default traces and budget client timeouts by actual duration.

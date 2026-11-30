@@ -77,7 +77,7 @@ class FixedCaseTest(unittest.TestCase):
             with self.assertRaises(ValueError):runner.run('/build',[], '/out','case', '/plan','/route','/reg',policy='legacy',ram=False,coalescer=False,protect_sec=60)
             child.assert_not_called()
 
-    def fake_case(self,*,client_timeout=False,server_exit=False,policy='legacy',protect_sec=None,qualification=True,interval_sec=1):
+    def fake_case(self,*,client_timeout=False,server_exit=False,policy='legacy',protect_sec=None,qualification=True,interval_sec=1,repeated=False):
         temporary=tempfile.TemporaryDirectory();self.addCleanup(temporary.cleanup);root=Path(temporary.name)
         build=root/'build';build.mkdir()
         server=build/'dfkv_server'
@@ -90,7 +90,8 @@ class FixedCaseTest(unittest.TestCase):
         for index in range(3):
             parent=root/str(index);parent.mkdir();dirs.append(parent/'fixed')
         output=root/'out';registration=root/'registration';source=root/'route';source.mkdir()
-        plan=runner.runtime.workload.generate(sizes=[4096,1048577],due_first=True,prefill=12,steps=1,interval_sec=interval_sec,arrival_batch=24,delays_sec=[1,2,3])
+        extra=dict(repeat_offsets_sec=[0,30,120,300],repeat_cohort_stride=2) if repeated else {}
+        plan=runner.runtime.workload.generate(**extra,sizes=[4096,1048577],due_first=True,prefill=12,steps=1,interval_sec=interval_sec,arrival_batch=24,delays_sec=[1,2,3])
         plan_path=root/'plan.json';plan_path.write_text(json.dumps(plan))
         manifest=dict(route_fingerprint='a'*64)
         for name in ('routes.json','identities.jsonl','routes.bin','oracle.stdout','oracle.stderr'):
@@ -101,9 +102,18 @@ class FixedCaseTest(unittest.TestCase):
                     puts=[dict(object_id=i) for i in range(9)],client_closed=True,route_fingerprint='a'*64)
         def client(command,env,log,sampler,**kwargs):
             self.assertEqual(kwargs['timeout'],120 if qualification else interval_sec+300)
+            if repeated:
+                self.assertEqual(command,runner.measurement_command(build,output))
             if client_timeout:code='import time;time.sleep(10)'
             else:
                 code='import json,pathlib,time;time.sleep(.3);p=pathlib.Path('+repr(str(output/'client'))+');p.mkdir();(p/"report.json").write_text('+repr(json.dumps(report))+')'
+            if repeated and not client_timeout:
+                # The actual spawned fixture reads the handoff plan. It does
+                # not run the native client or claim cache-business results.
+                code+=';plan=json.loads(pathlib.Path('+repr(str(output/'plan.json'))+').read_text());'+\
+                    'assert plan["schema"]=="dfkv-prefix-delayed-plan-v3";'+\
+                    'assert plan["config"]["repeat_offsets_sec"]==[0,30,120,300];'+\
+                    '(p/"received-plan-sha.txt").write_text(plan["sha256"])'
             return original_run_client([sys.executable,'-c',code],env,log,sampler,
                 timeout=.01 if client_timeout else 3,receipt=kwargs['receipt'])
         patches=[(runner.runtime.common,'guest_paths',dict(return_value=([p.parent for p in dirs],output))),
@@ -168,6 +178,19 @@ class FixedCaseTest(unittest.TestCase):
         self.assertIn('received protection=30',(output/'server.log').read_text())
         self.assertTrue(result['server_reaped']);self.assertTrue(result['client_process']['reaped'])
         self.assertEqual(json.loads((output/'plan.json').read_text())['config']['interval_sec'],8)
+
+    def test_v3_round_plan_handoff_uses_same_client_and_duration_budget(self):
+        result,dirs,output,registration=self.fake_case(policy='lifetime',protect_sec=180,
+            qualification=False,interval_sec=8,repeated=True)
+        self.assertTrue(result['passed'],result)
+        self.assertEqual(result['cases'][0]['client_timeout_sec'],308)
+        plan=json.loads((output/'plan.json').read_text())
+        self.assertEqual(plan['schema'],'dfkv-prefix-delayed-plan-v3')
+        self.assertEqual(plan['config']['repeat_cohort_stride'],2)
+        self.assertEqual((output/'client/received-plan-sha.txt').read_text(),plan['sha256'])
+        self.assertEqual(result['cases'][0]['client_command'],runner.measurement_command(output.parent/'build',output))
+        self.assertTrue(result['server_reaped']);self.assertTrue(result['client_process']['reaped'])
+        self.assertEqual(result['client_process']['exit'],0)
 
     def test_early_nonzero_fake_server_is_not_success(self):
         result,dirs,output,registration=self.fake_case(server_exit=True)

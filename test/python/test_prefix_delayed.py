@@ -691,5 +691,237 @@ class SparseArrivalTest(unittest.TestCase):
         self.assertEqual(sum(row['planned'] for row in bins.values()), summary['planned_requests'])
 
 
+class RepeatedReuseTest(unittest.TestCase):
+    run_plan = DelayedTest.run_plan
+
+    def plan(self, **kwargs):
+        return delayed.generate(**dict(dict(prefill=24, steps=12, arrival_batch=24,
+            delays_sec=[1,3,7], hot_interval_sec=2, sizes=[4096],
+            repeat_offsets_sec=[0,2,4], repeat_cohort_stride=2), **kwargs))
+
+    def test_opt_in_schema_bounds_copy_and_default_preservation(self):
+        plan = self.plan()
+        self.assertEqual(plan['schema'], 'dfkv-prefix-delayed-plan-v3')
+        delayed.validate(plan)
+        plan['config']['repeat_offsets_sec'][1] = 1
+        self.assertEqual(self.plan()['config']['repeat_offsets_sec'], [0,2,4])
+        implicit = self.plan(repeat_cohort_stride=1)
+        config = dict(implicit['config'])
+        del config['repeat_cohort_stride']
+        self.assertEqual(delayed.generate(**config), implicit)
+        for value in ([], [1], [0,0], [0,2,1], [0,True], [0,601], [0,1,2,3,4,5], (0,1), None):
+            with self.subTest(offsets=value), self.assertRaises(ValueError):
+                self.plan(repeat_offsets_sec=value)
+        for value in (False, 0, 3, 1.0, '2'):
+            with self.subTest(stride=value), self.assertRaises(ValueError):
+                self.plan(repeat_cohort_stride=value)
+        with self.assertRaises(ValueError):
+            delayed.generate(repeat_offsets_sec=[0,1])
+        with self.assertRaises(ValueError):
+            delayed.generate(sizes=[4096], repeat_cohort_stride=2)
+        self.assertNotIn('repeat_offsets_sec', delayed.generate()['config'])
+        self.assertNotIn('repeat_cohort_stride', delayed.generate(sizes=[4096])['config'])
+
+    def test_all_planned_rounds_same_ids_absolute_ages_and_single_cohorts(self):
+        plan, report, _ = self.run_plan()
+        self.assertTrue(report['passed'], report['failure'])
+        self.assertEqual(report['schema'], 'dfkv-prefix-delayed-ledger-v3')
+        summary = delayed.check(plan, report)
+        rows = [row for row in report['requests'] if row['kind'] == 'delayed']
+        identities = {(row['step'],row['delay_sec'],row['round_index']) for row in rows}
+        expected = {(step,delay,round_index) for step in range(12) for delay in (1,3,7)
+                    for round_index in range(3 if step % 2 == 0 else 1)}
+        self.assertEqual(identities, expected)
+        self.assertEqual(len(rows), len(expected))
+        self.assertEqual(summary['planned_delayed_requests'], 72)
+        self.assertEqual(summary['enrolled_chains'], 36)
+        self.assertEqual(summary['planned_chains'], 36)
+        self.assertEqual(summary['by_reuse_group']['single']['planned'], 18)
+        self.assertEqual(summary['by_reuse_group']['repeated']['planned'], 54)
+        self.assertEqual(summary['by_round']['0']['completed'], 25)
+        self.assertEqual(summary['by_round']['1']['completed'], 11)
+        self.assertEqual(summary['by_round']['2']['completed'], 8)
+        self.assertEqual(summary['censored_delayed_requests'], 28)
+        self.assertEqual(summary['by_prior_refill']['prior_refill']['planned'], 0)
+        for step in range(12):
+            for delay in (1,3,7):
+                chain = [row for row in rows if row['step'] == step and row['delay_sec'] == delay]
+                self.assertEqual(len({tuple(row['object_ids']) for row in chain}), 1)
+                self.assertEqual(len({row['ack_ns'] for row in chain}), 1)
+                for row in chain:
+                    self.assertEqual(row['scheduled_due_ns'], row['ack_ns'] +
+                                     (delay + row['repeat_offset_sec']) * delayed.NS)
+                    self.assertEqual(row['reuse_group'], 'repeated' if step % 2 == 0 else 'single')
+                    if row['state'] == 'completed':
+                        self.assertGreaterEqual(row['started_ns'], row['scheduled_due_ns'])
+                        self.assertLessEqual(row['started_ns'], row['scheduled_due_ns'] + 2 * delayed.NS)
+                        self.assertEqual(row['age_ns'], row['started_ns'] - row['ack_ns'])
+                        self.assertEqual(row['prior_rounds_completed'], row['round_index'])
+                        self.assertEqual(row['prior_refill_put_acks'], 0)
+                    else:
+                        self.assertEqual(row['state'], 'censored')
+                        self.assertGreater(row['scheduled_due_ns'], report['cutoff_ns'])
+                        self.assertIsNone(row['prior_rounds_completed'])
+
+    def test_suffix_refill_recorded_without_rescheduling_or_generation_claim(self):
+        plan = self.plan()
+        clock = Clock()
+        backend = Backend(clock)
+        original = backend.get
+        removed = False
+        def get(obj, expected):
+            nonlocal removed
+            if obj['object_id'] == 26 and not removed:
+                del backend.values[obj['key_hex']]
+                removed = True
+            return original(obj, expected)
+        backend.get = get
+        report = delayed.replay(plan, backend, clock=clock.clock, sleep=clock.sleep)
+        self.assertTrue(report['passed'], report['failure'])
+        summary = delayed.check(plan, report)
+        rows = sorted((row for row in report['requests'] if row['kind'] == 'delayed' and
+                       row['step'] == 0 and row['delay_sec'] == 1), key=lambda row: row['round_index'])
+        self.assertEqual([row['refill_put_acks'] for row in rows], [6,0,0])
+        self.assertEqual([row['prior_refill_put_acks'] for row in rows], [0,6,6])
+        self.assertEqual([row['prior_refill_rounds'] for row in rows], [0,1,1])
+        self.assertEqual([row['prior_rounds_completed'] for row in rows], [0,1,2])
+        self.assertEqual([row['scheduled_due_ns'] - row['ack_ns'] for row in rows],
+                         [delayed.NS, 3 * delayed.NS, 5 * delayed.NS])
+        self.assertEqual(rows[0]['first_unconfirmed_block'], 2)
+        self.assertEqual(rows[0]['event_end'] - rows[0]['event_start'], 4)
+        self.assertEqual([row['usable_tokens'] for row in rows], [24,160,160])
+        self.assertEqual(summary['by_prior_refill']['prior_refill']['completed'], 2)
+        self.assertEqual(summary['by_prior_refill']['prior_refill']['full_prefix_count'], 2)
+        self.assertEqual(len(report['events']), backend.calls)
+        self.assertTrue(all(delayed.object_for(plan,index)['generation'] == 0 for index in rows[0]['object_ids']))
+
+    def test_rehashed_round_schedule_history_and_summary_tamper_rejected(self):
+        plan, report, _ = self.run_plan()
+        def first(report):
+            return next(row for row in report['requests'] if row['kind'] == 'delayed')
+        changes = [lambda r: first(r).update(round_index=1),
+                   lambda r: first(r).update(scheduled_due_ns=0),
+                   lambda r: first(r).update(prior_refill_put_acks=8),
+                   lambda r: first(r).update(prior_rounds_completed=1),
+                   lambda r: first(r).update(reuse_group='single'),
+                   lambda r: r['summary']['by_round']['1'].update(planned=0),
+                   lambda r: r['summary']['by_prior_refill']['prior_refill'].update(full_prefix_count=1),
+                   lambda r: r['summary'].update(censored_delayed_requests=0),
+                   lambda r: r['requests'].pop()]
+        for change in changes:
+            altered = copy.deepcopy(report)
+            change(altered)
+            with self.assertRaises(ValueError):
+                delayed.check(plan, _seal(altered))
+
+    def test_native_failure_preserves_every_round_and_no_false_censor_or_miss(self):
+        for failure in (('put',1), ('get',2)):
+            with self.subTest(failure=failure):
+                plan, report, backend = self.run_plan(fail=failure)
+                self.assertFalse(report['passed'])
+                summary = delayed.check(plan, report)
+                self.assertEqual(summary['planned_delayed_requests'], 72)
+                self.assertEqual(summary['by_round']['0']['planned'], 36)
+                self.assertEqual(summary['by_round']['1']['planned'], 18)
+                self.assertEqual(summary['censored_delayed_requests'], 0)
+                self.assertEqual(summary['by_prior_refill']['unobserved']['planned'], 72)
+                self.assertEqual(summary['native']['get_misses'], 0)
+                self.assertEqual(len(report['events']), backend.calls)
+
+    def test_later_round_native_error_aborts_without_refill_or_followup(self):
+        plan=self.plan()
+        clock=Clock()
+        backend=Backend(clock)
+        original=backend.get
+        calls=0
+        def get(obj,expected):
+            nonlocal calls
+            result=original(obj,expected)
+            if obj['object_id']==24:
+                calls+=1
+                if calls==2:
+                    return 'error',None
+            return result
+        backend.get=get
+        report=delayed.replay(plan,backend,clock=clock.clock,sleep=clock.sleep)
+        self.assertFalse(report['passed'])
+        summary=delayed.check(plan,report)
+        rows=sorted((row for row in report['requests'] if row['kind']=='delayed' and
+                     row['step']==0 and row['delay_sec']==1),key=lambda row:row['round_index'])
+        self.assertEqual([row['state'] for row in rows],['completed','failed','not_attempted'])
+        self.assertEqual(rows[1]['prior_rounds_completed'],1)
+        self.assertEqual(rows[1]['event_end']-rows[1]['event_start'],1)
+        self.assertEqual(rows[1]['refill_put_acks'],0)
+        self.assertEqual(summary['planned_delayed_requests'],72)
+        self.assertEqual(summary['native']['get_errors'],1)
+        self.assertEqual(summary['native']['get_misses'],0)
+        self.assertEqual(len(report['events']),backend.calls)
+
+    def test_sparse_intervals_keep_round_due_independent_of_arrival(self):
+        for interval in (2,4,8):
+            for due_first in (False,True):
+                with self.subTest(interval=interval, due_first=due_first):
+                    plan, report, _ = self.run_plan(self.plan(steps=4, interval_sec=interval, due_first=due_first))
+                    self.assertTrue(report['passed'], report['failure'])
+                    summary = delayed.check(plan, report)
+                    self.assertEqual(summary['planned_delayed_requests'], 24)
+                    self.assertEqual(summary['arrival_batches_acked'], 4)
+                    for row in report['requests']:
+                        if row['kind'] == 'delayed' and row['state'] == 'completed':
+                            self.assertGreaterEqual(row['started_ns'], row['scheduled_due_ns'])
+                            self.assertLessEqual(row['started_ns'], row['scheduled_due_ns'] + 2 * delayed.NS)
+
+    def test_cli_requires_explicit_sizes_and_accepts_opt_in(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'plan.json'
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(delayed.main(['generate','--output',str(path),
+                    '--repeat-offsets-sec','0','30','120','300']), 1)
+                self.assertFalse(path.exists())
+                self.assertEqual(delayed.main(['generate','--output',str(path),'--sizes','4096',
+                    '--repeat-offsets-sec','0','30','120','300','--repeat-cohort-stride','2']), 0)
+            plan = delayed.load(path)
+            delayed.validate(plan)
+            self.assertEqual(plan['schema'], 'dfkv-prefix-delayed-plan-v3')
+            self.assertEqual(plan['config']['repeat_offsets_sec'], [0,30,120,300])
+            self.assertEqual(plan['config']['repeat_cohort_stride'], 2)
+
+    def test_full_1800_second_round_plan_preserves_censor_and_file_bounds(self):
+        plan, report, _ = self.run_plan(self.plan(steps=225, interval_sec=8,
+            arrival_batch=64, delays_sec=[45,185,600], hot_interval_sec=5,
+            repeat_offsets_sec=[0,30,120,300]))
+        self.assertTrue(report['passed'],report['failure'])
+        summary=delayed.check(plan,report)
+        self.assertEqual(summary['planned_delayed_requests'],225*3+113*3*3)
+        self.assertEqual(summary['enrolled_chains'],225*3)
+        self.assertEqual(summary['by_reuse_group']['single']['planned'],112*3)
+        self.assertEqual(summary['by_reuse_group']['repeated']['planned'],113*3*4)
+        self.assertEqual(report['cutoff_ns']-report['measurement_started_ns'],1800*delayed.NS)
+        for delay in (45,185,600):
+            for index,offset in enumerate((0,30,120,300)):
+                steps=range(225) if index==0 else range(0,225,2)
+                expected=sum(step*8+delay+offset<1800 for step in steps)
+                group=summary['by_delay_round'][str(delay)][str(index)]
+                self.assertEqual(group['completed'],expected)
+                self.assertEqual(group['censored'],group['planned']-expected)
+                self.assertEqual(group['not_attempted'],0)
+        self.assertLess(len(delayed.encode(report)),delayed.MAX_FILE_BYTES)
+
+    def test_actual_monotonic_rounds_use_original_enrollment_ack(self):
+        # Actual scheduler clock; fake payload backend, no service or real disk.
+        plan = self.plan(steps=2, interval_sec=2, delays_sec=[1,2,3],
+                         repeat_offsets_sec=[0,1,2], hot_interval_sec=1)
+        report = delayed.replay(plan, Backend(Clock()))
+        self.assertTrue(report['passed'], report['failure'])
+        summary = delayed.check(plan, report)
+        rows = [row for row in report['requests'] if row['kind'] == 'delayed' and row['step'] == 0 and row['delay_sec'] == 1]
+        self.assertEqual([row['round_index'] for row in rows], [0,1,2])
+        self.assertEqual(len({row['ack_ns'] for row in rows}), 1)
+        self.assertEqual(summary['by_round']['2']['completed'], 1)
+        for row in rows:
+            self.assertGreaterEqual(row['started_ns'], row['scheduled_due_ns'])
+            self.assertLessEqual(row['started_ns'], row['scheduled_due_ns'] + 2 * delayed.NS)
+
+
 if __name__=='__main__':
     unittest.main()

@@ -4,6 +4,8 @@
 Absolute one-second scheduler ticks are never caught up or silently dropped.
 Arrivals use bounded 1..8 second intervals; reuse and hot clocks stay in seconds. Batch
 ACK time is a conservative chain-ready upper bound, not a device commit time.
+Opt-in v3 repeats use absolute offsets from the original first-reuse due time;
+refill ACKs never reset that clock and do not prove resident-generation survival.
 The external supervisor owns disk ACK, thermal safety, stores and process limits.
 """
 import argparse
@@ -28,7 +30,7 @@ NS = 1_000_000_000
 
 
 def generate(**kwargs):
-    if set(kwargs)-set(DEFAULTS)-{'sizes','due_first'}:
+    if set(kwargs)-set(DEFAULTS)-{'sizes','due_first','repeat_offsets_sec','repeat_cohort_stride'}:
         raise ValueError('unknown config')
     if 'due_first' in kwargs and ('sizes' not in kwargs or type(kwargs['due_first']) is not bool):
         raise ValueError('due_first must be an explicit v2 boolean')
@@ -46,6 +48,18 @@ def generate(**kwargs):
             delays!=sorted(set(delays))):
         raise ValueError('invalid delays')
     config['delays_sec']=list(delays)
+    repeated='repeat_offsets_sec' in kwargs
+    if 'repeat_cohort_stride' in kwargs and not repeated:
+        raise ValueError('repeat cohort stride requires repeat offsets')
+    if repeated:
+        offsets=config['repeat_offsets_sec']
+        if ('sizes' not in kwargs or type(offsets) is not list or not 1<=len(offsets)<=5 or
+                any(type(value) is not int or not 0<=value<=600 for value in offsets) or
+                offsets!=sorted(set(offsets)) or offsets[0]!=0):
+            raise ValueError('invalid repeat offsets or missing mixed sizes')
+        config['repeat_offsets_sec']=list(offsets)
+        config['repeat_cohort_stride']=config.get('repeat_cohort_stride',1)
+        _integer(config['repeat_cohort_stride'],'repeat_cohort_stride',1,2)
     mixed='sizes' in kwargs
     if mixed:
         sizes=config['sizes']
@@ -56,7 +70,7 @@ def generate(**kwargs):
                 config['arrival_batch']>64):
             raise ValueError('invalid mixed sizes, scalar length or batch memory bound')
         config['sizes']=list(sizes)
-    return _seal(dict(schema='dfkv-prefix-delayed-plan-v2' if mixed else 'dfkv-prefix-delayed-plan-v1',
+    return _seal(dict(schema='dfkv-prefix-delayed-plan-v3' if repeated else ('dfkv-prefix-delayed-plan-v2' if mixed else 'dfkv-prefix-delayed-plan-v1'),
                       synthetic=True,config=config))
 
 
@@ -114,6 +128,13 @@ def _execute(plan,invoke,schedule,transport):
     size_counts={}
     mixed='sizes' in config
     due_first=config.get('due_first',False)
+    repeated='repeat_offsets_sec' in config
+    offsets=config.get('repeat_offsets_sec',[0])
+    histories={}
+    def offsets_for_step(step):
+        return offsets if step%config.get('repeat_cohort_stride',1)==0 else [0]
+    def reuse_group(step):
+        return 'repeated' if len(offsets_for_step(step))>1 else 'single'
     failed=None
     start=cutoff=None
     enrolled={}
@@ -147,7 +168,7 @@ def _execute(plan,invoke,schedule,transport):
         if status in ('error','unknown'):
             failed=dict(reason='native_failure',event_index=len(events)-1,status=status)
         return event
-    def request(ids,kind,step,delay=None,ack=None):
+    def request(ids,kind,step,delay=None,ack=None,round_index=None,repeat_offset=0,history=None):
         nonlocal failed
         begin=len(events)
         usable=0
@@ -156,11 +177,14 @@ def _execute(plan,invoke,schedule,transport):
         refill=0
         known=True
         first=None
+        due_ns=None if ack is None else ack+(delay+repeat_offset)*NS
         for offset,index in enumerate(ids):
             event=call('get',[index],kind)
             first=event['started_ns'] if first is None else first
-            if failed is None and ack is not None and offset==0 and not ack+delay*NS<=first<=ack+(delay+config['max_lateness_sec'])*NS:
+            if failed is None and ack is not None and offset==0 and not due_ns<=first<=due_ns+config['max_lateness_sec']*NS:
                 failed=dict(reason='reuse_deadline',step=step,delay_sec=delay)
+                if round_index is not None:
+                    failed['round_index']=round_index
             status=event['status']
             statuses.append(status)
             if status!='hit':
@@ -187,12 +211,28 @@ def _execute(plan,invoke,schedule,transport):
                              recompute_proxy_tokens=target-usable if known and boundary<len(ids) else 0,
                              state='completed' if failed is None else 'failed',
                              event_start=begin,event_end=len(events)))
+        if round_index is not None:
+            # Logical ACK history is not a resident-generation or survival probe.
+            # Refill never moves this chain's original absolute reuse schedule.
+            requests[-1].update(round_index=round_index,repeat_offset_sec=repeat_offset,
+                                reuse_group=reuse_group(step),
+                                scheduled_due_ns=due_ns,
+                                prior_rounds_completed=history['completed'],
+                                prior_refill_rounds=history['refill_rounds'],
+                                prior_refill_put_acks=history['refill_acks'])
+            if failed is None:
+                history['completed']+=1
+            if refill:
+                history['refill_rounds']+=1
+                history['refill_acks']+=refill
     def due(now):
-        for identity,item in sorted(enrolled.items(),key=lambda entry:(entry[1]['ack']+entry[1]['delay']*NS,entry[0])):
+        for identity,item in sorted(enrolled.items(),key=lambda entry:(entry[1]['ack']+(entry[1]['delay']+entry[1].get('offset',0))*NS,entry[0])):
             if failed is not None:
                 return
-            if not item['done'] and item['ack']+item['delay']*NS<=min(now,cutoff):
-                request(item['ids'],'delayed',identity[0],item['delay'],item['ack'])
+            if not item['done'] and item['ack']+(item['delay']+item.get('offset',0))*NS<=min(now,cutoff):
+                request(item['ids'],'delayed',identity[0],item['delay'],item['ack'],
+                        identity[2] if repeated else None,item.get('offset',0),
+                        histories.get(identity[:2]))
                 item['done']=True
                 if due_first:
                     # Native GET/refill time may make the next chain eligible.
@@ -242,8 +282,14 @@ def _execute(plan,invoke,schedule,transport):
                     if failed is not None:
                         break
                     for group,delay in enumerate(config['delays_sec']):
-                        enrolled[(step,delay)]=dict(ids=list(range(first+group*8,first+(group+1)*8)),
-                                                  ack=event['finished_ns'],delay=delay,done=False)
+                        if repeated:
+                            histories[(step,delay)]=dict(completed=0,refill_rounds=0,refill_acks=0)
+                        for round_index,offset in enumerate(offsets_for_step(step)):
+                            identity=(step,delay,round_index) if repeated else (step,delay)
+                            enrolled[identity]=dict(ids=list(range(first+group*8,first+(group+1)*8)),
+                                                   ack=event['finished_ns'],delay=delay,done=False)
+                            if repeated:
+                                enrolled[identity]['offset']=offset
                     due(event['finished_ns'])
                     if failed is not None:
                         break
@@ -267,20 +313,30 @@ def _execute(plan,invoke,schedule,transport):
     except (OSError,ValueError,RuntimeError) as error:
         # Internal/checker errors are not converted into successful terminal calls.
         raise
-    existing={(row['step'],row['delay_sec']) for row in requests if row['kind']=='delayed'}
+    existing={(row['step'],row['delay_sec'],row.get('round_index',0))
+              for row in requests if row['kind']=='delayed'}
     for step in range(config['steps']):
         for group,delay in enumerate(config['delays_sec']):
-            identity=(step,delay)
-            if identity in existing:
-                continue
-            first=config['prefill']+step*config['arrival_batch']+group*8
-            item=enrolled.get(identity)
-            censored=item is not None and cutoff is not None and item['ack']+delay*NS>cutoff
-            requests.append(dict(kind='delayed',step=step,delay_sec=delay,
-                                 object_ids=list(range(first,first+8)),ack_ns=item['ack'] if item else None,
-                                 state='censored' if censored else 'not_attempted',
-                                 target_tokens=sum(object_for(plan,index)['tokens'] for index in range(first,first+8)),
-                                 usable_tokens=None,confirmed_prefix_tokens=0,refill_put_acks=0,refill_payload_bytes=0))
+            for round_index,offset in enumerate(offsets_for_step(step)):
+                identity=(step,delay,round_index)
+                if identity in existing:
+                    continue
+                first=config['prefill']+step*config['arrival_batch']+group*8
+                item=enrolled.get(identity if repeated else identity[:2])
+                due_ns=item['ack']+(delay+offset)*NS if item else None
+                censored=due_ns is not None and cutoff is not None and due_ns>cutoff
+                requests.append(dict(kind='delayed',step=step,delay_sec=delay,
+                                     object_ids=list(range(first,first+8)),ack_ns=item['ack'] if item else None,
+                                     state='censored' if censored else 'not_attempted',
+                                     target_tokens=sum(object_for(plan,index)['tokens'] for index in range(first,first+8)),
+                                     usable_tokens=None,confirmed_prefix_tokens=0,refill_put_acks=0,refill_payload_bytes=0))
+                if repeated:
+                    # No observation means no refill-history classification. Do
+                    # not turn censored or failed/unattempted rounds into hits.
+                    requests[-1].update(round_index=round_index,repeat_offset_sec=offset,
+                                        reuse_group=reuse_group(step),
+                                        scheduled_due_ns=due_ns,prior_rounds_completed=None,
+                                        prior_refill_rounds=None,prior_refill_put_acks=None)
     existing={(row['step'],row['kind']) for row in requests}
     for step in range(0,config['steps']*config['interval_sec'],config['hot_interval_sec']):
         for ids,kind in ((list(range(8)),'hot-long'),([0,1,2,3,8,9,10,11],'hot-branch'),(list(range(2)),'hot-short')):
@@ -317,8 +373,9 @@ def _execute(plan,invoke,schedule,transport):
             for kind in sorted({row['kind'] for row in business})}
     fields=('get_hits','get_misses','get_errors','get_unknown','put_acks','put_bytes','put_errors','put_unknown','get_attempts','put_attempts')
     summary=dict(formal_ab=False,benefit_scope=prefix.BENEFIT_SCOPE,by_kind=groups,
-                 enrolled_chains=len(enrolled),planned_chains=config['steps']*3,
-                 censored_chains=sum(row['state']=='censored' for row in business),
+                 enrolled_chains=len(histories) if repeated else len(enrolled),planned_chains=config['steps']*3,
+                 censored_chains=(len({(row['step'],row['delay_sec']) for row in business if row['state']=='censored'})
+                                  if repeated else sum(row['state']=='censored' for row in business)),
                  completed_requests=sum(row['state']=='completed' for row in business),
                  planned_requests=len(business),
                  arrival_batches_planned=config['steps'],
@@ -328,10 +385,27 @@ def _execute(plan,invoke,schedule,transport):
     for delay in config['delays_sec']:
         rows=[row for row in business if row.get('delay_sec')==delay]
         group=summarize(rows)
-        group['enrolled']=sum(key[1]==delay for key in enrolled)
-        group['due']=sum(item['ack']+delay*NS<=cutoff for key,item in enrolled.items() if key[1]==delay) if cutoff is not None else 0
-        group['due_target_tokens']=sum(row['target_tokens'] for row in rows if row.get('ack_ns') is not None and row['ack_ns']+delay*NS<=cutoff) if cutoff is not None else 0
+        group['enrolled']=sum(key[1]==delay for key in (histories if repeated else enrolled))
+        group['due']=sum(item['ack']+(delay+item.get('offset',0))*NS<=cutoff for key,item in enrolled.items() if key[1]==delay) if cutoff is not None else 0
+        group['due_target_tokens']=sum(row['target_tokens'] for row in rows if row.get('ack_ns') is not None and row['ack_ns']+(delay+row.get('repeat_offset_sec',0))*NS<=cutoff) if cutoff is not None else 0
         summary['by_delay'][str(delay)]=group
+    if repeated:
+        delayed_rows=[row for row in business if row['kind']=='delayed']
+        summary['planned_delayed_requests']=len(delayed_rows)
+        summary['censored_delayed_requests']=sum(row['state']=='censored' for row in delayed_rows)
+        summary['by_reuse_group']={name:summarize([row for row in delayed_rows if row['reuse_group']==name])
+                                   for name in ('single','repeated')}
+        summary['by_round']={str(index):summarize([row for row in delayed_rows if row['round_index']==index])
+                             for index in range(len(offsets))}
+        summary['by_delay_round']={str(delay):{
+            str(index):summarize([row for row in delayed_rows if row['delay_sec']==delay and row['round_index']==index])
+            for index in range(len(offsets))} for delay in config['delays_sec']}
+        def refill_group(row):
+            if row['prior_refill_rounds'] is None:
+                return 'unobserved'
+            return 'prior_refill' if row['prior_refill_rounds'] else 'no_prior_refill'
+        summary['by_prior_refill']={name:summarize([row for row in delayed_rows if refill_group(row)==name])
+                                  for name in ('no_prior_refill','prior_refill','unobserved')}
     if mixed:
         summary['native_by_size']={str(length):{field:size_counts.get(str(length),Counter())[field]
                                                for field in fields} for length in config['sizes']}
@@ -341,7 +415,7 @@ def _execute(plan,invoke,schedule,transport):
         summary['by_enrollment_window']={str(second):summarize([row for row in business
                                          if second<=row['step']*(config['interval_sec'] if row['kind']=='delayed' else 1)<second+300])
                                          for second in range(0,config['steps']*config['interval_sec'],300)}
-    return _seal(dict(schema='dfkv-prefix-delayed-ledger-v2' if mixed else 'dfkv-prefix-delayed-ledger-v1',plan_sha256=plan['sha256'],
+    return _seal(dict(schema='dfkv-prefix-delayed-ledger-v3' if repeated else ('dfkv-prefix-delayed-ledger-v2' if mixed else 'dfkv-prefix-delayed-ledger-v1'),plan_sha256=plan['sha256'],
                       transport=transport,passed=failed is None,failure=failed,
                       measurement_started_ns=start,cutoff_ns=cutoff,controls=controls,
                       events=events,requests=requests,summary=summary))
@@ -440,6 +514,9 @@ def main(argv=None):
     commands=parser.add_subparsers(dest='command',required=True)
     generator=commands.add_parser('generate')
     generator.add_argument('--output',required=True,type=Path)
+    generator.add_argument('--sizes',type=int,nargs='+')
+    generator.add_argument('--repeat-offsets-sec',type=int,nargs='+')
+    generator.add_argument('--repeat-cohort-stride',type=int)
     for command_name in ('run','check'):
         command=commands.add_parser(command_name)
         command.add_argument('--plan',required=True,type=Path)
@@ -453,7 +530,14 @@ def main(argv=None):
     backend=None
     try:
         if args.command=='generate':
-            result=generate()
+            config={}
+            if args.sizes is not None:
+                config['sizes']=args.sizes
+            if args.repeat_offsets_sec is not None:
+                config['repeat_offsets_sec']=args.repeat_offsets_sec
+            if args.repeat_cohort_stride is not None:
+                config['repeat_cohort_stride']=args.repeat_cohort_stride
+            result=generate(**config)
             _write(args.output,result)
         elif args.command=='check':
             result=check(load(args.plan),load(args.ledger))
