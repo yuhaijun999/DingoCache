@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add opt-in bounded native timeout capture for resident-donor diagnostics,
+  retaining separate workload and observer outcomes without changing eviction;
+  validate separate static/shared compile records before capture startup.
+
 - Add test-only table-sync/shared-lock stall diagnostics and expose separate
   table, bind and record-write observations without changing production I/O.
 

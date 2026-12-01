@@ -21,6 +21,22 @@ import run_runtime_matrix as runtime
 STORE=Path('/data/disk1/cases/fixed-resident-donor-v1')
 
 
+class CapturedSampler(runtime.Sampler):
+    """Keep opt-in native observers separate from periodic HTTP sampling."""
+    def __init__(self,directory,server_pid,receipt,observer):
+        super().__init__(directory,server_pid,receipt,False,isolate_metric_fetch_errors=True)
+        self.observer=observer
+
+    def set_client_process(self,child):
+        super().set_client_process(child)
+        self.observer.start_client(child)
+
+    def sample(self):
+        self.observer.check()
+        super().sample()
+        self.observer.check()
+
+
 def row_config(policy,profile):
     if policy not in ('legacy','lifetime') or profile!='class-default':raise ValueError('explicit policy and class-default required')
     return dict(policy=policy,validation_profile=profile,max_reads=2 if policy=='lifetime' else None,
@@ -62,7 +78,10 @@ def preflight(store):
 def tools():
     return dict(runtime._tools(),**runtime.mixed._hashes([Path(__file__),Path(workload.__file__),
         Path(lifecycle.__file__),Path(profiles.__file__),
-        Path(__file__).with_name('donor_observation.py')]))
+        Path(__file__).with_name('donor_observation.py'),
+        Path(__file__).with_name('native_wait_capture.py'),
+        Path(__file__).with_name('gdb_completion_capture.py'),
+        Path(__file__).with_name('native_build_contract.py')]))
 
 
 def audit_phases(plan,report,directory,store,policy):
@@ -87,11 +106,25 @@ def audit_phases(plan,report,directory,store,policy):
         scope='four initial resident transfers followed by no-write membership retention; not continuous migration')
 
 
-def run(build,store,output,registration,case_id,plan_path,routes_path,*,policy,profile='class-default',qualification=False):
+def run(build,store,output,registration,case_id,plan_path,routes_path,*,policy,profile='class-default',qualification=False,capture=False):
     row=row_config(policy,profile);store=Path(store);output=Path(output)
     check_paths(store,output)
     if type(qualification) is not bool:raise ValueError('explicit qualification boolean required')
-    build=Path(build).resolve(strict=True);binaries=[build/name for name in ('dfkv_server','libdfkv.so','dfkv_disk_route_probe')]
+    if type(capture) is not bool:raise ValueError('explicit capture boolean required')
+    if capture and (not qualification or policy!='legacy'):
+        raise ValueError('native capture is limited to a legacy PUT-only diagnostic')
+    row['native_capture_enabled']=capture
+    build=Path(build).resolve(strict=True)
+    if capture:
+        from native_build_contract import analyze
+        database=build/'compile_commands.json'
+        if database.is_symlink() or not database.is_file() or database.stat().st_size>16*1024**2:
+            raise ValueError('bounded ordinary capture compile database required')
+        row['native_build_contract']=analyze(json.loads(database.read_text()),
+            str(Path(__file__).resolve().parents[2]/'src/transport/rdma_transport.cc'))
+        if row['native_build_contract']['passed'] is not True:
+            raise ValueError('capture compile contract: '+str(row['native_build_contract']['errors']))
+    binaries=[build/name for name in ('dfkv_server','libdfkv.so','dfkv_disk_route_probe')]
     plan=prefix_delayed.load(plan_path);workload.native_shape(plan)
     routes_path=Path(routes_path);manifest=prefix_delayed.load(routes_path)
     workload.verify_routes(manifest,plan,store,routes_path.parent,binaries[2])
@@ -123,9 +156,10 @@ def run(build,store,output,registration,case_id,plan_path,routes_path,*,policy,p
             '--port','12000','--rdma-port','12001','--rdma-dev','rxe0','--max-msg','2097152',
             '--metrics-port','12010','--metrics-bind','127.0.0.1']
         client=client_command(build,output,store,policy,qualification)
+        if capture:client+=['--capture-dir',str(output/'native-capture')]
         timeout=600 if qualification else plan['config']['duration_sec']+185+900
         row.update(command=command,client_command=client,client_timeout_sec=timeout,state='running')
-        server=None;sampler=None
+        server=None;sampler=None;observer=None
         try:
             check_frozen()
             with (output/'server.log').open('x') as log:
@@ -136,8 +170,14 @@ def run(build,store,output,registration,case_id,plan_path,routes_path,*,policy,p
                 profiles.check_startup((output/'server.log').read_text(),row)
                 header=geometry_header(store);(output/'slab_meta.bin').write_bytes(header)
                 row['persisted_geometry_sha256']=hashlib.sha256(header).hexdigest()
-                sampler=runtime.Sampler(output,server.pid,row['client_process'],False,
-                    isolate_metric_fetch_errors=True)
+                if capture:
+                    from native_wait_capture import Capture
+                    observer=Capture(output/'native-capture')
+                    observer.start_server(server)
+                    sampler=CapturedSampler(output,server.pid,row['client_process'],observer)
+                else:
+                    sampler=runtime.Sampler(output,server.pid,row['client_process'],False,
+                        isolate_metric_fetch_errors=True)
                 runtime.mixed.run_client(client,profiles.environment(row),output/'client.log',sampler,timeout=timeout,receipt=row['client_process'])
                 check_frozen();after=runtime.baseline._scrape(12010);(output/'after.prom').write_text(after)
                 report=prefix_delayed.load(output/'client/report.json')
@@ -169,6 +209,13 @@ def run(build,store,output,registration,case_id,plan_path,routes_path,*,policy,p
             row['failure_metrics']=observation
             if not isinstance(error,Exception):raise
         finally:
+            if observer is not None:
+                try:
+                    row['native_capture_receipt']=observer.close()
+                    if row['native_capture_receipt'].get('passed') is not True:
+                        row['state']='failed';result['errors'].append('native capture incomplete')
+                except Exception as error:
+                    row['state']='failed';result['errors'].append('native capture cleanup: '+str(error))
             if sampler is not None:
                 row['metric_observation_gap_count']=len(sampler.metric_gaps)
                 if sampler.client is not None:row['client_process']['starttime_ticks']=sampler.client.starttime_ticks
@@ -191,9 +238,9 @@ def main(argv=None):
     parser=argparse.ArgumentParser(description=__doc__)
     for name in ('build','dir','output','registration','plan','routes'):parser.add_argument('--'+name,type=Path,required=True)
     parser.add_argument('--case-id',required=True);parser.add_argument('--policy',choices=('legacy','lifetime'),required=True)
-    parser.add_argument('--profile',choices=('class-default',),default='class-default');parser.add_argument('--qualification',action='store_true')
+    parser.add_argument('--profile',choices=('class-default',),default='class-default');parser.add_argument('--qualification',action='store_true');parser.add_argument('--capture',action='store_true')
     args=parser.parse_args(argv);result=run(args.build,args.dir,args.output,args.registration,args.case_id,args.plan,args.routes,
-        policy=args.policy,profile=args.profile,qualification=args.qualification)
+        policy=args.policy,profile=args.profile,qualification=args.qualification,capture=args.capture)
     print(json.dumps(dict(passed=result['passed'],errors=result['errors'],output=str(args.output))),flush=True)
     return 0 if result['passed'] else 1
 

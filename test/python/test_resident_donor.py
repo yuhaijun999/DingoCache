@@ -306,5 +306,44 @@ class NativeClientMetricsTest(unittest.TestCase):
             error=json.loads((output/'client-metrics-error.json').read_text())
             self.assertLessEqual(len(error['error']),512);self.assertFalse((output/'report.json').exists())
 
+    def test_capture_barrier_runs_after_handle_open_before_business(self):
+        import disk_scenarios
+        events=[];library=self.library(events)
+        library.dfkv_open_v2=lambda options:events.append('open') or 101
+        report=dict(passed=True,summary={})
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);plan=root/'plan.json';donor.write(plan,donor.generate());output=root/'out'
+            argv=['run','--plan',str(plan),'--lib','fake-native-library','--members','n=127.0.0.1:12001',
+                '--output',str(output),'--store','/data/disk1/cases/fixed-resident-donor-v1',
+                '--policy','legacy','--qualification','--capture-dir',str(root/'capture')]
+            def business(*args,**kwargs):
+                events.append('business');return report
+            with mock.patch.object(disk_scenarios,'load_library',return_value=library),mock.patch.object(donor,'replay',side_effect=business),mock.patch('native_wait_capture.before_replay',side_effect=lambda directory:events.append('barrier')):
+                self.assertEqual(donor.main(argv),0)
+            self.assertEqual(events,['open','barrier','business','snapshot','close'])
+
+    def test_capture_barrier_failure_closes_handle_and_never_replays(self):
+        import disk_scenarios
+        events=[];library=self.library(events)
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);plan=root/'plan.json';donor.write(plan,donor.generate());output=root/'out'
+            argv=['run','--plan',str(plan),'--lib','fake-native-library','--members','n=127.0.0.1:12001',
+                '--output',str(output),'--store','/data/disk1/cases/fixed-resident-donor-v1',
+                '--policy','legacy','--qualification','--capture-dir',str(root/'capture')]
+            with mock.patch.object(disk_scenarios,'load_library',return_value=library),mock.patch.object(donor,'replay') as replay,mock.patch('native_wait_capture.before_replay',side_effect=RuntimeError('capture not ready')):
+                with self.assertRaisesRegex(RuntimeError,'capture not ready'):donor.main(argv)
+                replay.assert_not_called()
+            self.assertEqual(events,['snapshot','close'])
+            self.assertFalse((output/'report.json').exists())
+
+    def test_capture_cli_rejects_lifetime_before_output_creation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);plan=root/'plan.json';donor.write(plan,donor.generate());output=root/'out'
+            argv=['run','--plan',str(plan),'--lib','missing','--members','n=127.0.0.1:12001',
+                '--output',str(output),'--store','/data/disk1/cases/fixed-resident-donor-v1',
+                '--policy','lifetime','--qualification','--capture-dir',str(root/'capture')]
+            with self.assertRaisesRegex(ValueError,'legacy PUT-only'):donor.main(argv)
+            self.assertFalse(output.exists())
+
 
 if __name__=='__main__':unittest.main()

@@ -535,12 +535,14 @@ def main(argv=None):
     generator.add_argument('--hot-mode',choices=('cold','mixed'),default='cold');generator.add_argument('--duration-sec',type=int,choices=(1200,3600),default=1200)
     route=commands.add_parser('freeze-routes');route.add_argument('--helper',type=Path,required=True);route.add_argument('--plan',type=Path,required=True);route.add_argument('--dir',type=Path,required=True);route.add_argument('--output',type=Path,required=True)
     checker=commands.add_parser('check');checker.add_argument('--plan',type=Path,required=True);checker.add_argument('--report',type=Path,required=True)
-    runner=commands.add_parser('run');runner.add_argument('--plan',type=Path,required=True);runner.add_argument('--lib',type=Path,required=True);runner.add_argument('--members',required=True);runner.add_argument('--output',type=Path,required=True);runner.add_argument('--store',type=Path,required=True);runner.add_argument('--policy',choices=('legacy','lifetime'),required=True);runner.add_argument('--qualification',action='store_true')
+    runner=commands.add_parser('run');runner.add_argument('--plan',type=Path,required=True);runner.add_argument('--lib',type=Path,required=True);runner.add_argument('--members',required=True);runner.add_argument('--output',type=Path,required=True);runner.add_argument('--store',type=Path,required=True);runner.add_argument('--policy',choices=('legacy','lifetime'),required=True);runner.add_argument('--qualification',action='store_true');runner.add_argument('--capture-dir',type=Path)
     args=parser.parse_args(argv)
     if args.command=='plan':write(args.output,generate(hot_mode=args.hot_mode,duration_sec=args.duration_sec));return 0
     plan=prefix_delayed.load(args.plan);validate(plan)
     if args.command=='freeze-routes':freeze_routes(args.helper,plan,args.dir,args.output);return 0
     if args.command=='check':print(json.dumps(check(plan,prefix_delayed.load(args.report)),sort_keys=True));return 0
+    if args.capture_dir is not None and (not args.qualification or args.policy!='legacy'):
+        raise ValueError('capture is limited to legacy PUT-only diagnostics')
     native_shape(plan);args.output.mkdir(exist_ok=False);prior={}
     def snapshot(name):
         return capture_phase_snapshot(args.output,name,args.store,args.policy,prior)
@@ -549,7 +551,11 @@ def main(argv=None):
     backend=None
     try:
         backend=prefix_delayed.RdmaBackend(load_library(str(args.lib)),args.members,bytes.fromhex(object_for(plan,0)['namespace_hex']))
-        try:report=replay(plan,backend,qualification=args.qualification,snapshot=snapshot)
+        try:
+            if args.capture_dir is not None:
+                from native_wait_capture import before_replay
+                before_replay(args.capture_dir)
+            report=replay(plan,backend,qualification=args.qualification,snapshot=snapshot)
         finally:capture_client_metrics(backend,args.output)
         backend.close();backend=None;write(args.output/'report.json',report)
         print(json.dumps(dict(passed=report['passed'],summary=report['summary'])),flush=True)

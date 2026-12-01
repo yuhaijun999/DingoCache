@@ -17,7 +17,7 @@ from test_resident_donor import metrics
 
 
 class ResidentCaseTest(unittest.TestCase):
-    def fake_case(self,*,qualification=False,hot_mode='mixed',timeout=False,early_exit=False,failure_scrape_error=False,metric_gap=False):
+    def fake_case(self,*,qualification=False,hot_mode='mixed',timeout=False,early_exit=False,failure_scrape_error=False,metric_gap=False,capture=False,observer=None):
         temporary=tempfile.TemporaryDirectory();self.addCleanup(temporary.cleanup);root=Path(temporary.name)
         build=root/'build';build.mkdir();parent=root/'data';parent.mkdir();store=parent/'fixed';output=root/'out';registration=root/'registration'
         header=struct.pack('=IIQQI',0x424C534D,3,runner.workload.EXTENT,runner.workload.A_SLOT,12)+bytes(36)
@@ -26,6 +26,12 @@ class ResidentCaseTest(unittest.TestCase):
             'p=Path(sys.argv[sys.argv.index("--dir")+1]);(p/"slab_meta").write_bytes('+repr(header)+')\n'+
             ('sys.exit(7)\n' if early_exit else 'while True:time.sleep(.05)\n'));script.chmod(0o755)
         for name in ('libdfkv.so','dfkv_disk_route_probe'):(build/name).write_text('fixture only')
+        if capture:
+            source=str(Path(__file__).resolve().parents[2]/'src/transport/rdma_transport.cc')
+            rows=[dict(directory=str(build),file=source,arguments=['c++','-g','-o',
+                'CMakeFiles/'+target+'.dir/src/transport/rdma_transport.cc.o','-c',source])
+                for target in ('dfkv_core','dfkv')]
+            (build/'compile_commands.json').write_text(json.dumps(rows))
         plan=runner.workload.generate(hot_mode=hot_mode);plan_path=root/'plan.json';runner.workload.write(plan_path,plan)
         routes=root/'routes';routes.mkdir();manifest=dict(route_fingerprint='a'*64)
         for name in ('routes.json','identities.jsonl','oracle.stdout','oracle.stderr'):
@@ -49,7 +55,7 @@ class ResidentCaseTest(unittest.TestCase):
             nonlocal client_failed
             self.assertTrue(sampler.isolate_metric_fetch_errors)
             self.assertEqual('--qualification' in command,qualification)
-            self.assertEqual(command[command.index('--policy')+1],'lifetime')
+            self.assertEqual(command[command.index('--policy')+1],'legacy' if capture else 'lifetime')
             self.assertEqual(command[command.index('--store')+1],str(store))
             self.assertEqual(kwargs['timeout'],600 if qualification else 1200+185+900)
             report=dict(passed=True,transport='rdma',qualification_only=qualification)
@@ -77,8 +83,64 @@ class ResidentCaseTest(unittest.TestCase):
             (runner.runtime.quick,'check_ports',dict(return_value=None))]
         with ExitStack() as stack:
             for owner,name,kwargs in patches:stack.enter_context(mock.patch.object(owner,name,**kwargs))
-            result=runner.run(build,store,output,registration,'fixture',plan_path,routes/'routes.json',policy='lifetime',qualification=qualification)
+            if observer is not None:stack.enter_context(mock.patch('native_wait_capture.Capture',return_value=observer))
+            result=runner.run(build,store,output,registration,'fixture',plan_path,routes/'routes.json',policy='legacy' if capture else 'lifetime',qualification=qualification,capture=capture)
         return result,output,store
+
+    def test_opt_in_capture_attaches_real_owned_children_and_closes_before_server(self):
+        observer=mock.Mock();observer.close.return_value={'diagnostic_only':True,'passed':True}
+        def close():
+            server=observer.start_server.call_args.args[0]
+            self.assertIsNone(server.poll())
+            return {'diagnostic_only':True,'passed':True}
+        observer.close.side_effect=close
+        result,output,store=self.fake_case(qualification=True,capture=True,observer=observer)
+        self.assertTrue(result['passed'],result)
+        observer.start_server.assert_called_once();observer.start_client.assert_called_once()
+        observer.close.assert_called_once();self.assertGreater(observer.check.call_count,0)
+        self.assertEqual(observer.start_client.call_args.args[0].pid,result['client_process']['pid'])
+        self.assertTrue(result['cases'][0]['native_capture_enabled'])
+        frozen=json.loads((output/'frozen-case.json').read_text())
+        self.assertTrue(frozen['cases'][0]['native_capture_enabled'])
+        self.assertEqual(set(frozen['cases'][0]['native_build_contract']['targets']),{'dfkv_core','dfkv'})
+        self.assertTrue(result['cases'][0]['native_capture_receipt']['diagnostic_only'])
+
+    def test_incomplete_capture_cannot_pass_successful_business_fixture(self):
+        observer=mock.Mock();observer.close.return_value={'passed':False,'reason':'missing windows'}
+        result,output,store=self.fake_case(qualification=True,capture=True,observer=observer)
+        self.assertFalse(result['passed'])
+        self.assertIn('native capture incomplete',result['errors'])
+        self.assertTrue(json.loads((output/'client/report.json').read_text())['passed'])
+        self.assertTrue(result['client_process']['reaped']);self.assertTrue(result['server_reaped'])
+
+    def test_capture_cleanup_error_does_not_replace_original_client_timeout(self):
+        observer=mock.Mock();observer.close.side_effect=RuntimeError('detach unavailable')
+        result,output,store=self.fake_case(qualification=True,capture=True,observer=observer,timeout=True)
+        self.assertFalse(result['passed'])
+        self.assertTrue(any('TimeoutError' in error for error in result['errors']))
+        self.assertTrue(any('native capture cleanup: detach unavailable' in error for error in result['errors']))
+        self.assertTrue(result['client_process']['reaped']);self.assertTrue(result['server_reaped'])
+        observer.close.assert_called_once()
+
+    def test_capture_build_contract_rejects_optimized_target_before_case_open(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);source=str(Path(__file__).resolve().parents[2]/'src/transport/rdma_transport.cc')
+            rows=[dict(directory=str(root),file=source,arguments=['c++','-g','-O2','-o',
+                'CMakeFiles/'+target+'.dir/rdma_transport.cc.o','-c',source])for target in ('dfkv_core','dfkv')]
+            (root/'compile_commands.json').write_text(json.dumps(rows))
+            with mock.patch.object(runner.lifecycle,'Case')as case,self.assertRaisesRegex(ValueError,'capture compile contract'):
+                runner.run(root,runner.STORE,Path('/data/disk1/results/nope'),Path('/missing'),
+                    'fixture',Path('/missing'),Path('/missing'),policy='legacy',qualification=True,capture=True)
+            case.assert_not_called()
+
+    def test_capture_rejects_unbounded_scope_before_open(self):
+        for capture,qualification,policy in [('yes',True,'legacy'),(True,False,'legacy'),(True,True,'lifetime')]:
+            with self.subTest(capture=capture,qualification=qualification,policy=policy):
+                with mock.patch.object(runner.lifecycle,'Case') as case,self.assertRaises(ValueError):
+                    runner.run(Path('/missing'),runner.STORE,Path('/data/disk1/results/nope'),Path('/missing'),
+                        'fixture',Path('/missing'),Path('/missing'),policy=policy,
+                        capture=capture,qualification=qualification)
+                case.assert_not_called()
 
     def test_actual_owned_children_receive_mode_plan_and_single_store_scope(self):
         for qualification,mode in [(True,'cold'),(False,'mixed')]:

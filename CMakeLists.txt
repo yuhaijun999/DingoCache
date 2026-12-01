@@ -377,7 +377,7 @@ if(DFKV_BUILD_TESTS)
                 -p test_${runtime_test}.py)
       set_tests_properties(python_${runtime_test} PROPERTIES TIMEOUT 60)
     endforeach()
-    foreach(donor_test donor_cost_summary resident_donor resident_donor_case donor_observation observer_isolation)
+    foreach(donor_test donor_cost_summary resident_donor resident_donor_case donor_observation observer_isolation native_wait_capture native_build_contract)
       add_test(NAME python_${donor_test}
         COMMAND ${PYTHON3} -m unittest discover
                 -s ${CMAKE_CURRENT_SOURCE_DIR}/test/python
