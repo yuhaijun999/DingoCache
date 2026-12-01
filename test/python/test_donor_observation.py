@@ -81,4 +81,44 @@ class ObservationTest(unittest.TestCase):
             self.assertIsNone(result['intervals'][0]['counter_deltas']['donor_selection_ns'])
 
 
+    def test_table_sync_deltas_keep_inflight_endpoints_and_not_single_call(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);rows=self.fixture(root)
+            for row,attempts,completed,elapsed in zip(rows,(55,58),(54,57),(9290376516,21173365199)):
+                path=root/'client'/row['file']
+                text=path.read_text()
+                for field,value in (('attempts',attempts),('completed',completed),('errors',0),('elapsed_ns',elapsed)):
+                    text+='dfkv_slab_metadata_ops_'+field+'_total{path="table_sync"} '+str(value)+'\n'
+                path.write_text(text);row['sha256']=hashlib.sha256(text.encode()).hexdigest()
+                (root/'client'/('phase-'+row['name']+'.json')).write_text(json.dumps(row))
+            report=json.loads((root/'client/report.json').read_text());report['snapshots']=rows
+            (root/'client/report.json').write_text(json.dumps(report))
+            result=observation.analyze(root);delta=result['intervals'][0]
+            # This existing flag is donor-specific, not a table-sync claim.
+            self.assertTrue(delta['one_settled_completion_observed'])
+            self.assertTrue(any('donor_sync only' in item for item in result['limitations']))
+            self.assertEqual(delta['counter_deltas']['table_sync_completed'],3)
+            self.assertEqual(delta['counter_deltas']['table_sync_elapsed_ns'],11882988683)
+            for snapshot in result['snapshots']:
+                values=snapshot['counters']
+                self.assertEqual(values['table_sync_attempts']-values['table_sync_completed'],1)
+            self.assertFalse(delta['exact_operation_timestamps_available'])
+            self.assertFalse(result['release_approved'])
+
+    def test_other_metadata_paths_preserve_legacy_values_and_missing_unknowns(self):
+        text='dfkv_slab_metadata_ops_elapsed_ns_total{path="record_write"} 17\n'
+        text+='dfkv_slab_metadata_ops_elapsed_ns_total{path="bind_sync"} 19\n'
+        values=observation.counters(text,'legacy')
+        self.assertEqual(values['record_write_elapsed_ns'],17)
+        self.assertEqual(values['bind_sync_elapsed_ns'],19)
+        self.assertIsNone(values['table_sync_elapsed_ns'])
+        self.assertIsNone(values['donor_selection_ns'])
+
+    def test_table_sync_duplicate_and_noninteger_are_rejected(self):
+        name='dfkv_slab_metadata_ops_attempts_total{path="table_sync"}'
+        for text in (name+' 1\n'+name+' 2\n',name+' NaN\n',name+' -1\n'):
+            with self.subTest(text=text),self.assertRaises(ValueError):
+                observation.counters(text,'legacy')
+
+
 if __name__=='__main__':unittest.main()

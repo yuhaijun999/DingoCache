@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Add test-only table-sync/shared-lock stall diagnostics and expose separate
+  table, bind and record-write observations without changing production I/O.
+
 - Isolate opt-in resident-donor periodic metric transport gaps from client
   termination; preserve strict mandatory evidence, process deadlines and
   conservative sync-tail diagnostics without changing production policy.

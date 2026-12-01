@@ -190,3 +190,7 @@ Next recommended work is a separately bounded table-sync/shared-lock and
 completion-deadline diagnostic plan, preserving durability and the5000ms RDMA
 deadline. Do not restart the failed instance, pool older qualification passes,
 launch the ten long measurements, or alter production strategy to force green.
+
+Follow-up: [table-sync/shared-lock attribution](DISK_LIFETIME_TABLE_SYNC_ATTRIBUTION.md)
+separates background synchronization from inline allocator persistence; it does
+not change this failed native qualification into a pass.

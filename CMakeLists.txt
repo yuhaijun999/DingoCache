@@ -187,6 +187,11 @@ if(DFKV_BUILD_TESTS)
     get_filename_component(name ${t} NAME_WE)
     add_executable(${name} ${t})
     target_link_libraries(${name} PRIVATE dfkv_core GTest::gtest_main)
+    if(name STREQUAL "disk_sync_wait_test")
+      # Syscall gates are confined to this diagnostic test executable.
+      target_link_options(${name} PRIVATE
+        "-Wl,--wrap=fdatasync" "-Wl,--wrap=pwrite")
+    endif()
     # node_dedup_gpu_test drives real CUDA (arenas, contexts, cross-process
     # IPC via fork+exec). Under `ctest -j N` on the B200 gate it otherwise runs
     # concurrently with the RDMA datapath tests, and the child of the IPC test
@@ -197,6 +202,9 @@ if(DFKV_BUILD_TESTS)
       gtest_discover_tests(${name} PROPERTIES
         RESOURCE_LOCK gpu_rdma_hw
         ENVIRONMENT "${DFKV_UNIT_TEST_ENV}")
+    elseif(name STREQUAL "disk_sync_wait_test")
+      gtest_discover_tests(${name} PROPERTIES
+        TIMEOUT 30 ENVIRONMENT "${DFKV_UNIT_TEST_ENV}")
     else()
       gtest_discover_tests(${name} PROPERTIES
         ENVIRONMENT "${DFKV_UNIT_TEST_ENV}")

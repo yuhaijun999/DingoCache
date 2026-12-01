@@ -9,8 +9,11 @@ import re
 
 LIMIT=128*1024**2
 COUNTERS={
-    **{'donor_sync_'+short:'dfkv_slab_metadata_ops_'+full+'_total{path="donor_sync"}'
-       for short,full in [('attempts','attempts'),('completed','completed'),('errors','errors'),('elapsed_ns','elapsed_ns')]},
+    # All four paths are enabled in legacy as well. They are independent
+    # cumulative observations, not nested costs to sum or single-call timers.
+    **{path+'_'+field:'dfkv_slab_metadata_ops_'+field+'_total{path="'+path+'"}'
+       for path in ('donor_sync','table_sync','bind_sync','record_write')
+       for field in ('attempts','completed','errors','elapsed_ns')},
     'donor_selection_ns':'dfkv_slab_lifetime_donor_selection_ns_total',
     'donor_persistence_ns':'dfkv_slab_lifetime_donor_persistence_ns_total',
     'donor_released_residents':'dfkv_slab_lifetime_donor_released_residents_total',
@@ -132,6 +135,7 @@ def analyze(directory):
         snapshots=snapshots,intervals=intervals,limitations=[
             'Missing report, counter, lock sample or metric is unknown, never zero or an ACK.',
             'Prom counters are nontransactional; settled sequential phases support elapsed deltas, not reconstructed per-operation start/finish or exact HTTP cause.',
+            'The one_settled_completion_observed flag describes donor_sync only, not table_sync, bind_sync or record_write settlement.',
             'Nested allocator-held/persistence/sync elapsed intervals must not be added or labeled CPU/device latency.',
             'Service PUT counters are not the client ACK ledger. This tool never replaces independent workload/accounting/qualification gates.'])
 
