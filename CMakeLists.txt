@@ -301,7 +301,12 @@ if(DFKV_BUILD_TESTS)
       COMMAND ${PYTHON3} -m unittest discover
               -s ${CMAKE_CURRENT_SOURCE_DIR}/test/python
               -p test_prefix_delayed.py)
-    set_tests_properties(python_prefix_delayed PROPERTIES TIMEOUT 120)
+    set_tests_properties(python_prefix_delayed PROPERTIES TIMEOUT 900)
+    add_test(NAME python_prefix_efficiency
+      COMMAND ${PYTHON3} -m unittest discover
+              -s ${CMAKE_CURRENT_SOURCE_DIR}/test/python
+              -p test_prefix_efficiency.py)
+    set_tests_properties(python_prefix_efficiency PROPERTIES TIMEOUT 60)
     add_test(NAME python_prefix_attribution
       COMMAND ${PYTHON3} -m unittest discover
               -s ${CMAKE_CURRENT_SOURCE_DIR}/test/python

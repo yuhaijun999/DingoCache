@@ -3,6 +3,7 @@ from contextlib import ExitStack, redirect_stderr, redirect_stdout
 import io
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -12,7 +13,7 @@ from unittest import mock
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'deploy/validation'))
 import run_fixed_route_case as runner
-from test_runtime_matrix import startup
+from test_runtime_matrix import startup, metrics
 
 
 class FixedCaseTest(unittest.TestCase):
@@ -64,6 +65,18 @@ class FixedCaseTest(unittest.TestCase):
         b=runner.measurement_command(Path('/build'),Path('/out-B'))
         self.assertNotIn('--namespace',a)
         self.assertEqual([x for x in a if 'out-' not in x],[x for x in b if 'out-' not in x])
+    def test_qualification_command_carries_only_explicit_profile_and_policy(self):
+        build=Path('/build');plan=Path('/plan');routes=Path('/routes');output=Path('/output')
+        historical=[sys.executable,str(Path(runner.__file__)),'--client-qualification',
+            '--build','/build','--plan','/plan','--routes','/routes','--output','/output']
+        for policy in ('legacy','lifetime'):
+            row=runner.config(policy,False,False)
+            self.assertEqual(runner.qualification_command(build,plan,routes,output,row),historical)
+            for profile in runner.profiles.PROFILES:
+                row=runner.config(policy,False,False,validation_profile=profile)
+                self.assertEqual(runner.qualification_command(build,plan,routes,output,row),
+                    historical+['--validation-profile',profile,'--policy',policy])
+
     def test_route_contract_must_match_exact_paths_plan_and_weight(self):
         plan={'sha256':'a'*64};manifest={'plan_sha256':'a'*64,'server_visible_paths':['/a','/b','/c'],'weights':[10]*3}
         with mock.patch.object(runner.qualifier,'verify_route_files') as check:
@@ -77,12 +90,13 @@ class FixedCaseTest(unittest.TestCase):
             with self.assertRaises(ValueError):runner.run('/build',[], '/out','case', '/plan','/route','/reg',policy='legacy',ram=False,coalescer=False,protect_sec=60)
             child.assert_not_called()
 
-    def fake_case(self,*,client_timeout=False,server_exit=False,policy='legacy',protect_sec=None,qualification=True,interval_sec=1,repeated=False):
+    def fake_case(self,*,client_timeout=False,server_exit=False,policy='legacy',protect_sec=None,qualification=True,interval_sec=1,repeated=False,validation_profile=None):
         temporary=tempfile.TemporaryDirectory();self.addCleanup(temporary.cleanup);root=Path(temporary.name)
         build=root/'build';build.mkdir()
         server=build/'dfkv_server'
         server.write_text('#!/usr/bin/env python3\nimport os,signal,sys,time\nsignal.signal(signal.SIGTERM,lambda *_:sys.exit(0))\n'+
             'print("received protection="+os.environ.get("DFKV_SLAB_PROTECT_SEC","unset"),flush=True)\n'+
+            'print("received buckets="+os.environ.get("DFKV_SLAB_BUCKET_COUNT","unset"),flush=True)\n'+
             ('sys.exit(7)\n' if server_exit else 'while True:time.sleep(.1)\n'))
         server.chmod(0o755)
         for name in ('libdfkv.so','dfkv_disk_route_probe'):(build/name).write_text('test binary only')
@@ -122,18 +136,20 @@ class FixedCaseTest(unittest.TestCase):
             (runner.lifecycle,'volume_snapshot',dict(return_value=[dict(marker='fixture')]*3)),
             (runner.runtime.baseline,'_ready',dict(return_value=healthy)),
             (runner.runtime.baseline,'_scrape',dict(return_value=healthy)),
-            (runner.runtime,'check_geometry',dict(return_value=None)),(runner,'check_startup',dict(return_value=None)),
+            (runner.runtime,'check_geometry',dict(return_value=None)),
+            (runner.profiles,'check_geometry',dict(return_value=None)),(runner,'check_startup',dict(return_value=None)),
             (runner.runtime.matrix_resources,'snapshot',dict(return_value={})),
             (runner.runtime.mixed,'run_client',dict(side_effect=client)),
             (runner.runtime.quick,'check_ports',dict(return_value=None))]
         if not qualification:
             patches.extend([(runner.runtime.workload,'check',dict(return_value={})),
                 (runner.runtime,'check_admissions',dict(return_value={})),
-                (runner.runtime,'check_metrics',dict(return_value={}))])
+                (runner.runtime,'check_metrics',dict(return_value={})),
+                (runner.profiles,'check_metrics',dict(return_value=dict(correctness_passed=True,coverage_passed=False,required_missing=['watermark'])))])
         with ExitStack() as stack:
             for owner,name,kwargs in patches:stack.enter_context(mock.patch.object(owner,name,**kwargs))
             result=runner.run(build,dirs,output,'fixture',plan_path,source/'routes.json',registration,
-                policy=policy,ram=False,coalescer=False,qualification=qualification,protect_sec=protect_sec)
+                policy=policy,ram=False,coalescer=False,qualification=qualification,protect_sec=protect_sec,validation_profile=validation_profile)
         return result,dirs,output,registration
 
     def test_real_owned_fake_server_and_client_success_reap(self):
@@ -198,6 +214,28 @@ class FixedCaseTest(unittest.TestCase):
         self.assertEqual(result['server_exit'],7)
         self.assertTrue(all(p.is_dir() for p in dirs))
 
+
+    def test_default_profiles_reach_real_owned_children_and_timeout_still_fails(self):
+        for profile in runner.profiles.PROFILES:
+            result,dirs,output,registration=self.fake_case(policy='lifetime',validation_profile=profile)
+            self.assertTrue(result['passed'],result)
+            frozen=json.loads((output/'frozen-case.json').read_text())['cases'][0]
+            self.assertEqual(frozen['validation_profile'],profile)
+            self.assertEqual(frozen['environment']['DFKV_SLAB_BUCKET_COUNT'],'24')
+            self.assertIn('received buckets=24',(output/'server.log').read_text())
+            self.assertTrue(result['server_reaped']);self.assertTrue(result['client_process']['reaped'])
+        result,_,_,_=self.fake_case(policy='lifetime',validation_profile='combined-default',client_timeout=True)
+        self.assertFalse(result['passed']);self.assertIn('TimeoutError',' '.join(result['errors']))
+        self.assertTrue(result['server_reaped']);self.assertTrue(result['client_process']['reaped'])
+
+    def test_actual_correct_measurement_with_missing_branch_is_not_failed(self):
+        result,_,output,_=self.fake_case(policy='lifetime',validation_profile='combined-default',qualification=False)
+        self.assertTrue(result['passed']);self.assertTrue(result['correctness_passed'])
+        self.assertFalse(result['coverage_passed']);self.assertEqual(result['required_missing'],['watermark'])
+        stored=json.loads((output/'case.json').read_text())
+        self.assertTrue(stored['correctness_passed']);self.assertFalse(stored['coverage_passed'])
+        self.assertEqual(stored['required_missing'],['watermark'])
+
     def cli(self,output,result,*,extra=(),policy='legacy'):
         args=['--build','/fixture-build','--plan','/fixture-plan','--routes','/fixture-routes',
             '--output',str(output),'--registration','/fixture-registration','--case-id','fixture',
@@ -259,5 +297,126 @@ class FixedCaseTest(unittest.TestCase):
             code,summary=self.cli(Path('/not-needed'),dict(passed=True,route_fingerprint='a'*64,errors=[]))
         self.assertEqual(code,0);tail.assert_not_called()
         self.assertEqual(summary,dict(passed=True,output='/not-needed',route_fingerprint='a'*64))
+
+
+
+    def test_cli_profile_handoff_and_qualification_option_rejection(self):
+        args=['--build','/build','--plan','/plan','--routes','/routes','--output','/out',
+              '--registration','/reg','--case-id','case','--policy','lifetime','--ram','off',
+              '--coalescer','off','--dir','/a','--dir','/b','--dir','/c',
+              '--validation-profile','combined-default']
+        with mock.patch.object(runner,'run',return_value=dict(passed=True,route_fingerprint='a'*64)) as call,redirect_stdout(io.StringIO()):
+            self.assertEqual(runner.main(args),0)
+        self.assertEqual(call.call_args.kwargs['validation_profile'],'combined-default')
+        without_policy=list(args);index=without_policy.index('--policy');del without_policy[index:index+2]
+        with mock.patch.object(runner.runtime.workload,'load') as load,redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as caught:runner.main(without_policy+['--client-qualification'])
+        self.assertEqual(caught.exception.code,2);load.assert_not_called()
+
+class DefaultProfileTest(unittest.TestCase):
+    dirs=['/data/disk'+str(i)+'/cases/a' for i in (1,2,3)]
+    summary=dict(native=dict(get_hits=17,get_misses=3,get_attempts=20,get_errors=0,get_unknown=0,
+        put_acks=100,put_attempts=100,put_errors=0,put_unknown=0,put_bytes=409600))
+
+    def row(self,profile='combined-default',policy='lifetime'):
+        return runner.config(policy,False,False,validation_profile=profile)
+
+    def startup(self,row):
+        env=runner.environment(row)
+        values=dict(DFKV_PUT_ACK_MODE='disk',DFKV_SERVER_URING='on',DFKV_RAM_TIER='off',
+            DFKV_READ_COALESCE='off',disk_eviction_requested=row['policy'],disk_eviction_effective=row['policy'])
+        for key in ('DFKV_SLAB_EVICT_LOW_PCT','DFKV_SLAB_EVICT_HIGH_PCT','DFKV_SLAB_RECLAIM_MS','DFKV_DISK_HASH_WEIGHT',
+                    'DFKV_SLAB_EVICT_MAX_VICTIMS_PER_TICK'):
+            values[key]=env[key]
+        values.update({key:value if row['policy']=='lifetime' else 'inactive'
+            for key,value in runner.profiles.SCORES.items()})
+        return '\n'.join(key+' = '+value+' (fixture)' for key,value in values.items())
+
+    def prom(self,row,initial=False,*,watermark=0,background=0,class_victims=0):
+        text=metrics(row,self.dirs,initial=initial)
+        low,high,reclaim=runner.profiles.settings(row)
+        for suffix,value in [('watermark_high_bytes',4294967296//100*high),
+                             ('watermark_low_bytes',4294967296//100*low),('reclaim_interval_ms',reclaim)]:
+            text=re.sub(r'(dfkv_slab_disk_'+suffix+r'\{[^\n]*\}) 0',lambda m:m[1]+' '+str(value),text)
+        replacements=dict(dfkv_slab_watermark_evictions_total=watermark,dfkv_slab_reclaimed_total=background)
+        for key,value in replacements.items():
+            text=re.sub(r'^'+key+r' [^\n]*',key+' '+str(0 if initial else value),text,flags=re.M)
+        text+='dfkv_slab_lifetime_class_victims_total '+str(0 if initial else class_victims)+'\n'
+        return text
+
+    def test_profiles_use_default_scores_and_only_named_branch_overrides(self):
+        for profile in runner.profiles.PROFILES:
+            for policy in ('legacy','lifetime'):
+                row=self.row(profile,policy);env=runner.environment(row)
+                self.assertEqual(env['DFKV_SLAB_BUCKET_COUNT'],'24')
+                self.assertEqual(env['DFKV_SLAB_BUCKET_SEC'],'43200')
+                self.assertEqual(env['DFKV_SLAB_PROTECT_SEC'],'180')
+                self.assertEqual(env['DFKV_SLAB_RECLAIM_MS'],'0' if profile=='class-default' else '50')
+                runner.check_startup(self.startup(row),row)
+                runner.profiles.check_geometry(self.prom(row,True),self.dirs,row,initial=True)
+        for kwargs in [dict(validation_profile='unknown'),dict(validation_profile='combined-default',protect_sec=180)]:
+            with self.assertRaises(ValueError):runner.config('lifetime',False,False,**kwargs)
+        for ram,coal in [(True,False),(False,True)]:
+            with self.assertRaises(ValueError):runner.config('lifetime',ram,coal,validation_profile='combined-default')
+
+    def test_every_wrong_missing_or_duplicate_startup_field_fails(self):
+        for profile in runner.profiles.PROFILES:
+            for policy in ('legacy','lifetime'):
+                row=self.row(profile,policy);text=self.startup(row)
+                for line in text.splitlines():
+                    key=line.split(' = ')[0]
+                    for changed in (text.replace(line,key+' = wrong (fixture)'),text+'\n'+line,
+                                    '\n'.join(item for item in text.splitlines() if item!=line)):
+                        with self.subTest(profile=profile,policy=policy,key=key),self.assertRaises(ValueError):
+                            runner.check_startup(changed,row)
+
+    def test_native_counters_heat_and_original_metrics_are_validated(self):
+        for policy in ('legacy','lifetime'):
+            for profile in runner.profiles.PROFILES:
+                row=self.row(profile,policy);before=self.prom(row,True)
+                after=self.prom(row,watermark=0 if profile=='class-default' else 2)
+                result=runner.profiles.check_metrics(before,after,row,self.summary,self.dirs)
+                self.assertEqual(result['logical']['dfkv_cache_hit_total'],17)
+                for changed in (after.replace('dfkv_cache_hit_total 17','dfkv_cache_hit_total 16'),
+                                after.replace('dfkv_uring_completions_total 17','dfkv_uring_completions_total 16'),
+                                after.replace('dfkv_storage_healthy 1','dfkv_storage_healthy 0'),
+                                after.replace('dfkv_errors_total 0','dfkv_errors_total 1'),
+                                after.replace('dfkv_slab_disk_reclaim_interval_ms','bad_metric')):
+                    self.assertNotEqual(changed,after)
+                    with self.assertRaises((ValueError,RuntimeError)):runner.profiles.check_metrics(before,changed,row,self.summary,self.dirs)
+                if policy=='lifetime':
+                    changed=after.replace('dfkv_slab_lifetime_read_applied_total 17','dfkv_slab_lifetime_read_applied_total 16')
+                    with self.assertRaises((ValueError,RuntimeError)):runner.profiles.check_metrics(before,changed,row,self.summary,self.dirs)
+
+    def test_branch_evidence_not_profile_name_controls_isolation(self):
+        for policy in ('legacy','lifetime'):
+            row=self.row('watermark-default',policy);before=self.prom(row,True)
+            uncovered=runner.profiles.check_metrics(before,self.prom(row),row,self.summary,self.dirs)
+            self.assertTrue(uncovered['correctness_passed']);self.assertFalse(uncovered['coverage_passed'])
+            self.assertEqual(uncovered['required_missing'],['watermark'])
+            result=runner.profiles.check_metrics(before,self.prom(row,watermark=2,background=1),row,self.summary,self.dirs)
+            self.assertEqual(result['watermark_isolation'],'mixed')
+            row=self.row('class-default',policy);before=self.prom(row,True)
+            for after in (self.prom(row,watermark=1),self.prom(row,background=1)):
+                with self.assertRaises(ValueError):runner.profiles.check_metrics(before,after,row,self.summary,self.dirs)
+
+    def test_no_eviction_preserves_correctness_but_fails_required_coverage(self):
+        for profile in runner.profiles.PROFILES:
+            row=self.row(profile);before=self.prom(row,True);after=self.prom(row)
+            after=re.sub(r'^dfkv_evictions_total [^\n]*','dfkv_evictions_total 0',after,flags=re.M)
+            result=runner.profiles.check_metrics(before,after,row,self.summary,self.dirs)
+            self.assertTrue(result['correctness_passed']);self.assertFalse(result['coverage_passed'])
+            self.assertEqual(result['required_missing'],['any_eviction']+([] if profile=='class-default' else ['watermark']))
+            self.assertIn('background',result['optional_missing'])
+            # A failed conservation proof is still an error, not low coverage.
+            with self.assertRaises(ValueError):
+                runner.profiles.check_metrics(before,after.replace('dfkv_cache_hit_total 17','dfkv_cache_hit_total 16'),row,self.summary,self.dirs)
+
+    def test_wrong_geometry_disk_identity_or_reclaim_is_rejected(self):
+        row=self.row();text=self.prom(row,True)
+        for changed in (text.replace('reclaim_interval_ms{','wrong_interval{'),
+                        text.replace('} 50','} 0'),text.replace(self.dirs[0],'/wrong-disk'),
+                        text.replace(str(4294967296//100*92),str(4294967296//100*92+1))):
+            with self.assertRaises((ValueError,RuntimeError)):runner.profiles.check_geometry(changed,self.dirs,row,initial=True)
 
 if __name__=='__main__':unittest.main()

@@ -224,8 +224,12 @@ def check_put_route(before, after, dirs, expected_index, length):
             raise ValueError('qualification error series missing, changed or nonzero')
 
 
-def qualify(lib, members, plan, manifest, output, *, routes_directory=None, backend_factory=None, scrape=None):
-    """Caller must independently verify effective ACK/startup and fresh geometry."""
+def qualify(lib, members, plan, manifest, output, *, routes_directory=None, backend_factory=None, scrape=None, geometry_check=None):
+    """Caller verifies startup; the selected geometry is checked at every scrape.
+
+    geometry_check defaults to the historical zero-watermark runtime contract.
+    A profile caller supplies its explicit checker; raw metrics are unchanged.
+    """
     output = Path(output)
     output.mkdir(exist_ok=False)
     report = dict(passed=False, formal_ab=False, transport='rdma', qualification_only=True,
@@ -245,7 +249,11 @@ def qualify(lib, members, plan, manifest, output, *, routes_directory=None, back
             scrape = lambda: runtime.baseline._scrape(12010)
         before = scrape()
         (output / 'before.prom').write_text(before)
-        runtime.check_geometry(before, manifest['server_visible_paths'], initial=True)
+        if geometry_check is None:
+            geometry_check = runtime.check_geometry
+        if not callable(geometry_check):
+            raise ValueError('geometry checker must be callable')
+        geometry_check(before, manifest['server_visible_paths'], initial=True)
         namespace = bytes.fromhex(workload.object_for(plan, 0)['namespace_hex'])
         backend = backend_factory(namespace)
         if backend.transport != 'rdma':
@@ -263,6 +271,7 @@ def qualify(lib, members, plan, manifest, output, *, routes_directory=None, back
             name = f'put-{index:02d}.prom'
             (output / name).write_text(after)
             row.update(metrics_file=name, metrics_sha256=_sha(after.encode()))
+            geometry_check(after, manifest['server_visible_paths'])
             check_put_route(before, after, manifest['server_visible_paths'], selected['disk_index'], obj['length'])
             row['route_checked'] = True
             before = after

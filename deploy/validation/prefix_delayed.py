@@ -30,7 +30,7 @@ NS = 1_000_000_000
 
 
 def generate(**kwargs):
-    if set(kwargs)-set(DEFAULTS)-{'sizes','due_first','repeat_offsets_sec','repeat_cohort_stride'}:
+    if set(kwargs)-set(DEFAULTS)-{'sizes','due_first','repeat_offsets_sec','repeat_cohort_stride','extended_duration_sec'}:
         raise ValueError('unknown config')
     if 'due_first' in kwargs and ('sizes' not in kwargs or type(kwargs['due_first']) is not bool):
         raise ValueError('due_first must be an explicit v2 boolean')
@@ -40,8 +40,14 @@ def generate(**kwargs):
                             ('chain_length',8,8),('hot_interval_sec',1,30),
                             ('length',1,4096),('max_lateness_sec',1,5)]:
         _integer(config[name],name,low,high)
-    if config['steps']*config['interval_sec']>1800:
-        raise ValueError('measurement duration must not exceed 1800 seconds')
+    # Explicit opt-in only: old plans keep their original 30-minute bound.
+    extended = 'extended_duration_sec' in kwargs
+    if extended and (type(config['extended_duration_sec']) is not int or
+                     config['extended_duration_sec'] != 7200 or
+                     'repeat_offsets_sec' not in kwargs or 'sizes' not in kwargs):
+        raise ValueError('extended duration requires exactly 7200 and mixed repeat mode')
+    if config['steps']*config['interval_sec'] > (7200 if extended else 1800):
+        raise ValueError('measurement exceeds the explicit duration bound')
     delays=config['delays_sec']
     if (type(delays) is not list or len(delays)!=3 or
             any(type(value) is not int or not 1<=value<=600 for value in delays) or
@@ -70,7 +76,7 @@ def generate(**kwargs):
                 config['arrival_batch']>64):
             raise ValueError('invalid mixed sizes, scalar length or batch memory bound')
         config['sizes']=list(sizes)
-    return _seal(dict(schema='dfkv-prefix-delayed-plan-v3' if repeated else ('dfkv-prefix-delayed-plan-v2' if mixed else 'dfkv-prefix-delayed-plan-v1'),
+    return _seal(dict(schema='dfkv-prefix-delayed-plan-v4' if extended else ('dfkv-prefix-delayed-plan-v3' if repeated else ('dfkv-prefix-delayed-plan-v2' if mixed else 'dfkv-prefix-delayed-plan-v1')),
                       synthetic=True,config=config))
 
 
@@ -415,7 +421,7 @@ def _execute(plan,invoke,schedule,transport):
         summary['by_enrollment_window']={str(second):summarize([row for row in business
                                          if second<=row['step']*(config['interval_sec'] if row['kind']=='delayed' else 1)<second+300])
                                          for second in range(0,config['steps']*config['interval_sec'],300)}
-    return _seal(dict(schema='dfkv-prefix-delayed-ledger-v3' if repeated else ('dfkv-prefix-delayed-ledger-v2' if mixed else 'dfkv-prefix-delayed-ledger-v1'),plan_sha256=plan['sha256'],
+    return _seal(dict(schema='dfkv-prefix-delayed-ledger-v4' if 'extended_duration_sec' in config else ('dfkv-prefix-delayed-ledger-v3' if repeated else ('dfkv-prefix-delayed-ledger-v2' if mixed else 'dfkv-prefix-delayed-ledger-v1')),plan_sha256=plan['sha256'],
                       transport=transport,passed=failed is None,failure=failed,
                       measurement_started_ns=start,cutoff_ns=cutoff,controls=controls,
                       events=events,requests=requests,summary=summary))
@@ -517,6 +523,7 @@ def main(argv=None):
     generator.add_argument('--sizes',type=int,nargs='+')
     generator.add_argument('--repeat-offsets-sec',type=int,nargs='+')
     generator.add_argument('--repeat-cohort-stride',type=int)
+    generator.add_argument('--extended-duration-sec',type=int,choices=[7200])
     for command_name in ('run','check'):
         command=commands.add_parser(command_name)
         command.add_argument('--plan',required=True,type=Path)
@@ -537,6 +544,8 @@ def main(argv=None):
                 config['repeat_offsets_sec']=args.repeat_offsets_sec
             if args.repeat_cohort_stride is not None:
                 config['repeat_cohort_stride']=args.repeat_cohort_stride
+            if args.extended_duration_sec is not None:
+                config['extended_duration_sec']=args.extended_duration_sec
             result=generate(**config)
             _write(args.output,result)
         elif args.command=='check':

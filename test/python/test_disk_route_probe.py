@@ -18,6 +18,46 @@ ERROR_METRICS = ''.join('dfkv_errors_total{' + labels + '} 0\n' for labels in (
     'op="put",status="io"', 'op="get",status="io"', 'op="any",status="invalid"'))
 
 
+def qualification_fixture(plan, manifest, *, low=0, high=0, cadence=0, drift=None, wrong_route=False):
+    """Fake transport boundary with real per-PUT metrics and geometry checks."""
+    state=dict(puts=0,closed=False,values=[0,0,0])
+    dirs=manifest['server_visible_paths']
+    def scrape():
+        changed=drift if state['puts'] and drift else {}
+        settings=dict(low=low,high=high,cadence=cadence);settings.update(changed)
+        # Match the exporter: divide capacity before multiplying percentages.
+        expected=dict(capacity_bytes=4294967296,
+            watermark_low_bytes=4294967296//100*settings['low'],
+            watermark_high_bytes=4294967296//100*settings['high'],
+            reclaim_interval_ms=settings['cadence'])
+        lines=['dfkv_disk_objects{disk='+json.dumps(path)+'} '+str(n)
+               for path,n in zip(dirs,state['values'])]
+        for index,path in enumerate(dirs):
+            labels='{disk='+json.dumps(path)+',disk_index="'+str(index)+'"}'
+            lines.extend('dfkv_slab_disk_'+name+labels+' '+str(value) for name,value in expected.items())
+            lines.append('dfkv_slab_disk_watermark_high_observations_total'+labels+' 0')
+        values=dict(dfkv_cache_put_total=state['puts'],dfkv_bytes_written_total=state['puts']*4096,
+            dfkv_slab_lifetime_read_success_total=0,dfkv_storage_healthy=1,dfkv_slab_healthy=1,
+            dfkv_cache_hit_total=0,dfkv_cache_miss_total=0,
+            dfkv_rdma_pull_requests_dispatched_total=0,dfkv_rdma_pull_requests_terminal_total=0,
+            dfkv_uring_reads_total=0,dfkv_uring_completions_total=0,dfkv_evictions_total=0,
+            dfkv_slab_watermark_evictions_total=0,dfkv_slab_watermark_freed_slot_bytes_total=0,
+            dfkv_slab_watermark_freed_payload_bytes_total=0)
+        lines.extend(name+' '+str(value) for name,value in values.items())
+        return '\n'.join(lines)+'\n'+ERROR_METRICS
+    class Backend:
+        transport='rdma'
+        def __init__(self,*unused):pass
+        def put(self,obj,value):
+            if value!=workload.payload(plan,obj):raise AssertionError('fake boundary payload mismatch')
+            selected=manifest['qualification_objects'][state['puts']]
+            if obj['object_id']!=selected['object_id']:raise AssertionError('qualification order changed')
+            state['values'][(selected['disk_index']+int(wrong_route))%3]+=1;state['puts']+=1
+            return 'ack'
+        def close(self):state['closed']=True
+    return Backend,scrape,state
+
+
 class RouteProbeTest(unittest.TestCase):
     def setUp(self):
         self.plan = workload.generate(sizes=[4096, 1048577], steps=1,
@@ -179,7 +219,7 @@ class RouteProbeTest(unittest.TestCase):
                                 self.assertNotIn('route_checked', report['puts'][0])
                             if failure == 'put':
                                 self.assertEqual(report['puts'][0]['terminal'], 'unknown')
-                        initial.assert_called_once()
+                        self.assertEqual(initial.call_count,10 if failure in (None,'close') else 2 if failure=='route' else 1)
                     self.assertEqual(state['closed'], failure != 'initial')
             original = (routes / 'routes.bin').read_bytes()
             (routes / 'routes.bin').write_bytes(bytes([(original[0] + 1) % 3]) + original[1:])
@@ -189,6 +229,83 @@ class RouteProbeTest(unittest.TestCase):
                               Path(root) / 'corrupt', routes_directory=routes, backend_factory=backend)
             backend.assert_not_called()
             self.assertFalse(json.loads((Path(root) / 'corrupt/report.json').read_text())['passed'])
+
+    def qualification_child(self,root,profile=None,policy='legacy',*,low=0,high=0,cadence=0,drift=None,wrong_route=False):
+        import run_fixed_route_case as runner
+        helper=os.environ.get('DFKV_ROUTE_PROBE')
+        if helper is None:self.skipTest('actual C++ helper supplied by CTest via DFKV_ROUTE_PROBE')
+        plan=workload.generate(sizes=[4096,1048577],prefill=24,steps=1,arrival_batch=64,due_first=True)
+        plan_path=root/'plan.json';plan_path.write_text(json.dumps(plan))
+        routes=root/'routes';probe.freeze_routes(Path(helper),plan,self.dirs,routes)
+        output=root/'output';row=runner.config(policy,False,False,validation_profile=profile)
+        command=runner.qualification_command(Path(helper).parent,plan_path,routes/'routes.json',output,row)
+        # Real child enters main/qualify and executes the real frozen C++ map.
+        # Only RDMA library/backend and HTTP sampling are fake boundaries.
+        code=('import json,sys,types;from pathlib import Path;'+
+            'sys.path[:0]='+repr([str(Path(__file__).resolve().parent),str(Path(runner.__file__).resolve().parent)])+';'+
+            'import run_fixed_route_case as runner;from test_disk_route_probe import qualification_fixture;'+
+            'plan=runner.runtime.workload.load('+repr(str(plan_path))+');'+
+            'manifest=runner.runtime.workload.load('+repr(str(routes/'routes.json'))+');'+
+            'Backend,scrape,state=qualification_fixture(plan,manifest,low='+str(low)+',high='+str(high)+',cadence='+str(cadence)+',drift='+repr(drift)+',wrong_route='+repr(wrong_route)+');'+
+            'runner.runtime.workload.RdmaBackend=Backend;'+
+            'runner.runtime.baseline._scrape=lambda port:scrape();'+
+            'sys.modules["disk_scenarios"]=types.SimpleNamespace(load_library=lambda path:object());'+
+            'sys.exit(runner.main(sys.argv[1:]))')
+        child=subprocess.run([command[0],'-c',code,*command[2:]],capture_output=True,text=True,timeout=30)
+        return child,output,command
+
+    def test_actual_qualification_child_keeps_default_profile_geometry(self):
+        for profile in ('combined-default','watermark-default'):
+            for policy in ('legacy','lifetime'):
+                with self.subTest(profile=profile,policy=policy),tempfile.TemporaryDirectory() as temp:
+                    child,output,command=self.qualification_child(Path(temp),profile,policy,low=88,high=92,cadence=50)
+                    self.assertEqual(child.returncode,0,child.stderr)
+                    self.assertIn('--validation-profile',command);self.assertIn('--policy',command)
+                    report=json.loads((output/'report.json').read_text())
+                    self.assertTrue(report['passed']);self.assertEqual(len(report['puts']),9)
+                    self.assertEqual(report['business_requests'],0);self.assertTrue(report['client_closed'])
+
+    def test_actual_qualification_child_old_and_class_zero_geometry_remain_valid(self):
+        for profile in (None,'class-default'):
+            for policy in ('legacy','lifetime'):
+                with self.subTest(profile=profile,policy=policy),tempfile.TemporaryDirectory() as temp:
+                    child,output,command=self.qualification_child(Path(temp),profile,policy)
+                    self.assertEqual(child.returncode,0,child.stderr)
+                    self.assertEqual('--validation-profile' in command,profile is not None)
+                    report=json.loads((output/'report.json').read_text())
+                    self.assertTrue(report['passed']);self.assertEqual(len(report['puts']),9)
+                    self.assertEqual(report['business_requests'],0)
+
+    def test_actual_qualification_child_rejects_wrong_initial_watermarks_and_cadence(self):
+        for changed,field in [(dict(low=87),'watermark_low_bytes'),(dict(high=91),'watermark_high_bytes'),
+                              (dict(cadence=0),'reclaim_interval_ms')]:
+            with self.subTest(field=field),tempfile.TemporaryDirectory() as temp:
+                settings=dict(low=88,high=92,cadence=50);settings.update(changed)
+                child,output,_=self.qualification_child(Path(temp),'combined-default',**settings)
+                self.assertNotEqual(child.returncode,0);self.assertIn(field,child.stderr)
+                report=json.loads((output/'report.json').read_text())
+                self.assertFalse(report['passed']);self.assertEqual(report['puts'],[])
+                self.assertFalse(report['client_closed']);self.assertEqual(report['business_requests'],0)
+
+    def test_actual_qualification_child_rechecks_watermarks_and_cadence_after_ack(self):
+        for drift,field in [(dict(low=87),'watermark_low_bytes'),(dict(high=91),'watermark_high_bytes'),
+                            (dict(cadence=0),'reclaim_interval_ms')]:
+            with self.subTest(field=field),tempfile.TemporaryDirectory() as temp:
+                child,output,_=self.qualification_child(Path(temp),'combined-default',low=88,high=92,cadence=50,drift=drift)
+                self.assertNotEqual(child.returncode,0);self.assertIn(field,child.stderr)
+                report=json.loads((output/'report.json').read_text())
+                self.assertFalse(report['passed']);self.assertEqual(len(report['puts']),1)
+                self.assertEqual(report['puts'][0]['terminal'],'ack');self.assertTrue(report['client_closed'])
+                self.assertTrue((output/'put-00.prom').is_file())
+                self.assertNotIn('route_checked',report['puts'][0])
+
+    def test_actual_profile_qualification_still_rejects_wrong_route(self):
+        with tempfile.TemporaryDirectory() as temp:
+            child,output,_=self.qualification_child(Path(temp),'combined-default',low=88,high=92,cadence=50,wrong_route=True)
+            self.assertNotEqual(child.returncode,0);self.assertIn('actual server route differs',child.stderr)
+            report=json.loads((output/'report.json').read_text())
+            self.assertFalse(report['passed']);self.assertEqual(len(report['puts']),1)
+            self.assertTrue(report['client_closed']);self.assertEqual(report['business_requests'],0)
 
     def test_qualification_rejects_changed_manifest_and_plan_before_native(self):
         for manifest in ({}, dict(schema='dfkv-fixed-disk-route-v1', route_fingerprint='bad')):

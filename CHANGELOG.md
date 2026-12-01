@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add explicit default-score validation profiles and an opt-in two-hour prefix
+  replay with observed client-cost accounting; diagnostic only, production
+  defaults unchanged.
+
 - Add opt-in repeated new-prefix diagnostics with absolute per-round schedules,
   single-read controls, refill-history accounting and complete planned-round
   denominators; preserve existing default traces and production eviction rules.

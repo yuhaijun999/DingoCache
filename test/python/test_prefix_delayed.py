@@ -907,6 +907,78 @@ class RepeatedReuseTest(unittest.TestCase):
                 self.assertEqual(group['not_attempted'],0)
         self.assertLess(len(delayed.encode(report)),delayed.MAX_FILE_BYTES)
 
+    def test_extended_duration_is_explicit_strict_and_versioned(self):
+        for value in (True, 1800, 7199, 7201, 7200.0, '7200', None):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.plan(extended_duration_sec=value)
+        for config in (dict(extended_duration_sec=7200),
+                       dict(sizes=[4096], extended_duration_sec=7200)):
+            with self.assertRaises(ValueError):
+                delayed.generate(**config)
+        with self.assertRaises(ValueError):
+            self.plan(steps=901, interval_sec=8, extended_duration_sec=7200)
+        with self.assertRaises(ValueError):
+            self.plan(steps=900, interval_sec=8)
+        plan = self.plan(steps=900, interval_sec=8, extended_duration_sec=7200)
+        self.assertEqual(plan['schema'], 'dfkv-prefix-delayed-plan-v4')
+        delayed.validate(plan)
+        old = self.plan()
+        self.assertNotIn('extended_duration_sec', old['config'])
+        self.assertEqual(old['schema'], 'dfkv-prefix-delayed-plan-v3')
+        changed = copy.deepcopy(plan)
+        del changed['config']['extended_duration_sec']
+        with self.assertRaises(ValueError):
+            delayed.validate(_seal(changed))
+
+    def test_extended_failure_keeps_all_planned_requests(self):
+        plan = self.plan(steps=3, extended_duration_sec=7200)
+        _, report, _ = self.run_plan(plan, fail=('put',1))
+        self.assertFalse(report['passed'])
+        summary = delayed.check(plan, report)
+        self.assertEqual(summary['arrival_batches_acked'], 0)
+        self.assertEqual(summary['planned_chains'], 9)
+        self.assertEqual(summary['completed_requests'], 0)
+        self.assertGreater(summary['by_kind']['delayed']['not_attempted'], 0)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/'plan.json'
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertNotEqual(delayed.main(['generate','--output',str(path),
+                    '--extended-duration-sec','7200']), 0)
+                self.assertFalse(path.exists())
+                self.assertEqual(delayed.main(['generate','--output',str(path),
+                    '--sizes','4096','--repeat-offsets-sec','0','30',
+                    '--extended-duration-sec','7200']), 0)
+            self.assertEqual(delayed.load(path)['schema'], 'dfkv-prefix-delayed-plan-v4')
+
+    def test_extended_7200_seconds_replays_full_schedule_and_censor(self):
+        # A fake clock advances the actual scheduler through every second;
+        # this is not native two-hour hardware/stability evidence.
+        plan, report, _ = self.run_plan(self.plan(steps=1800, interval_sec=4,
+            arrival_batch=64, delays_sec=[45,185,600], hot_interval_sec=5,
+            repeat_offsets_sec=[0,30,120,300], extended_duration_sec=7200),
+            capacity=24)
+        self.assertTrue(report['passed'], report['failure'])
+        self.assertEqual(report['schema'], 'dfkv-prefix-delayed-ledger-v4')
+        summary = delayed.check(plan, report)
+        self.assertEqual(report['cutoff_ns']-report['measurement_started_ns'],
+                         7200*delayed.NS)
+        self.assertEqual(summary['arrival_batches_acked'], 1800)
+        self.assertEqual(summary['by_kind']['hot-long']['planned'], 1440)
+        self.assertEqual(len(summary['by_enrollment_window']), 24)
+        for delay in (45,185,600):
+            for index, offset in enumerate((0,30,120,300)):
+                steps = range(1800) if index == 0 else range(0,1800,2)
+                expected = sum(step*4+delay+offset < 7200 for step in steps)
+                group = summary['by_delay_round'][str(delay)][str(index)]
+                self.assertEqual(group['completed'], expected)
+                self.assertEqual(group['censored'], group['planned']-expected)
+                self.assertEqual(group['not_attempted'], 0)
+        self.assertLess(len(delayed.encode(report)), delayed.MAX_FILE_BYTES)
+        altered = copy.deepcopy(report)
+        altered['schema'] = 'dfkv-prefix-delayed-ledger-v3'
+        with self.assertRaises(ValueError):
+            delayed.check(plan, _seal(altered))
+
     def test_actual_monotonic_rounds_use_original_enrollment_ack(self):
         # Actual scheduler clock; fake payload backend, no service or real disk.
         plan = self.plan(steps=2, interval_sec=2, delays_sec=[1,2,3],

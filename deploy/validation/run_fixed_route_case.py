@@ -17,11 +17,12 @@ import sys
 
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 import fixed_route_lifecycle as lifecycle
+import fixed_route_profiles as profiles
 import qualify_disk_routes as qualifier
 import run_runtime_matrix as runtime
 
 
-def config(policy,ram,coalescer,*,protect_sec=None):
+def config(policy,ram,coalescer,*,protect_sec=None,validation_profile=None):
     if policy not in ('legacy','lifetime') or type(ram) is not bool or type(coalescer) is not bool:
         raise ValueError('one explicit policy/RAM/coalescer combination required')
     if protect_sec is not None and (policy!='lifetime' or type(protect_sec) is not int or protect_sec not in (15,30,60,180)):
@@ -31,16 +32,21 @@ def config(policy,ram,coalescer,*,protect_sec=None):
     if protect_sec is not None:
         row.update(protect_sec=protect_sec,
             protect_sec_scope='P also changes the first-early-read cutoff; not an isolated BOOST experiment')
+    if validation_profile is not None:
+        row['validation_profile']=validation_profile
+        profiles.settings(row)
     return row
 
 
 def environment(row):
+    if 'validation_profile' in row:return profiles.environment(row)
     env=runtime.environment(row);env['DFKV_DISK_HASH_WEIGHT']='10'
     if 'protect_sec' in row:env['DFKV_SLAB_PROTECT_SEC']=str(row['protect_sec'])
     return env
 
 
 def check_startup(text,row):
+    if 'validation_profile' in row:return profiles.check_startup(text,row)
     if 'protect_sec' in row:
         pattern=r'(\bDFKV_SLAB_PROTECT_SEC\s*=\s*)(\S+)(\s+\([^\n]*\))'
         matches=list(re.finditer(pattern,text))
@@ -62,6 +68,15 @@ def measurement_command(build,output):
         '--plan',str(output/'plan.json'),'--output',str(output/'client')]
 
 
+def qualification_command(build,plan,routes,output,row):
+    """The child must validate the same explicit geometry as its parent case."""
+    command=[sys.executable,str(Path(__file__)),'--client-qualification','--build',str(build),
+             '--plan',str(plan),'--routes',str(routes),'--output',str(output)]
+    if 'validation_profile' in row:
+        command.extend(['--validation-profile',row['validation_profile'],'--policy',row['policy']])
+    return command
+
+
 def check_routes(manifest,plan,dirs,directory,helper):
     if (manifest.get('server_visible_paths')!=list(map(str,dirs)) or manifest.get('weights')!=[10]*3 or
             manifest.get('plan_sha256')!=plan.get('sha256')):
@@ -72,11 +87,12 @@ def check_routes(manifest,plan,dirs,directory,helper):
 def _tools():
     paths=[Path(__file__),Path(__file__).with_name('fixed_route_lifecycle.py'),
            Path(__file__).with_name('qualify_disk_routes.py')]
+    paths.append(Path(profiles.__file__))
     return dict(runtime._tools(),**runtime.mixed._hashes(paths))
 
 
-def run(build,dirs,output,case_id,plan_path,routes_path,registration,*,policy,ram,coalescer,qualification=False,protect_sec=None):
-    row=config(policy,ram,coalescer,protect_sec=protect_sec)
+def run(build,dirs,output,case_id,plan_path,routes_path,registration,*,policy,ram,coalescer,qualification=False,protect_sec=None,validation_profile=None):
+    row=config(policy,ram,coalescer,protect_sec=protect_sec,validation_profile=validation_profile)
     if type(case_id) is not str or re.fullmatch(r'[A-Za-z0-9_-]{1,64}',case_id) is None or type(qualification) is not bool:
         raise ValueError('invalid case ID/qualification mode')
     if len(dirs)!=3 or any(',' in str(path) for path in dirs):raise ValueError('three fixed dirs required')
@@ -129,8 +145,7 @@ def run(build,dirs,output,case_id,plan_path,routes_path,registration,*,policy,ra
             '--max-msg','2097152','--metrics-port','12010','--metrics-bind','127.0.0.1']
         client=measurement_command(build,output)
         if qualification:
-            client=[sys.executable,str(Path(__file__)),'--client-qualification','--build',str(build),
-                    '--plan',str(local_plan),'--routes',str(route_dir/'routes.json'),'--output',str(output/'client')]
+            client=qualification_command(build,local_plan,route_dir/'routes.json',output/'client',row)
         timeout=120 if qualification else document['config']['steps']*document['config']['interval_sec']+300
         row.update(state='running',command=command,client_command=client,client_timeout_sec=timeout)
         server=None;sampler=None
@@ -142,7 +157,8 @@ def run(build,dirs,output,case_id,plan_path,routes_path,registration,*,policy,ra
                 row['server_starttime_ticks']=runtime.resources.ProcessSampler(server.pid,'server').starttime_ticks
                 before=runtime.baseline._ready(server,12010,output/'server.log',policy)
                 (output/'before.prom').write_text(before)
-                runtime.check_geometry(before,row['data_dirs'],initial=True)
+                (profiles.check_geometry(before,row['data_dirs'],row,initial=True)
+                 if validation_profile is not None else runtime.check_geometry(before,row['data_dirs'],initial=True))
                 check_startup((output/'server.log').read_text(),row)
                 row['registered_resources_before']=runtime.matrix_resources.snapshot(before,ram_enabled=ram)
                 sampler=runtime.Sampler(output,server.pid,row['client_process'],ram)
@@ -158,11 +174,13 @@ def run(build,dirs,output,case_id,plan_path,routes_path,registration,*,policy,ra
                             report.get('route_fingerprint')!=manifest['route_fingerprint']):
                         raise ValueError('invalid separate route qualification report')
                     row['qualification_report']=report
-                    runtime.check_geometry(after,row['data_dirs'])
+                    (profiles.check_geometry(after,row['data_dirs'],row)
+                     if validation_profile is not None else runtime.check_geometry(after,row['data_dirs']))
                 else:
                     summary=runtime.workload.check(document,report)
                     row.update(summary=summary,class_admissions=runtime.check_admissions(before,after,document,report),
-                        server_delta=runtime.check_metrics(before,after,row,summary,row['data_dirs']))
+                        server_delta=(profiles.check_metrics if validation_profile is not None else runtime.check_metrics)(
+                            before,after,row,summary,row['data_dirs']))
                 row['resource_summary']=runtime.resources.summarize(sampler.rows)
                 if any(not row['resource_summary']['roles'][role] for role in ('server','client')):
                     raise ValueError('both actual process resource roles required')
@@ -185,6 +203,13 @@ def run(build,dirs,output,case_id,plan_path,routes_path,registration,*,policy,ra
             if not result['errors'] and row['state']=='passed':
                 try:runtime.quick.check_ports();check_frozen();result['passed']=True
                 except BaseException as error:row['state']='failed';result['errors'].append(str(error))
+            if validation_profile is not None:
+                coverage=row.get('server_delta',{})
+                result.update(correctness_passed=result['passed'],
+                    coverage_passed=(None if qualification else coverage.get('coverage_passed',False))
+                                    if result['passed'] else False,
+                    required_missing=coverage.get('required_missing',[]),
+                    coverage_scope='qualification_not_measured' if qualification else 'measured_branches_separate_from_correctness')
             result=instance.finish(result)
         return result
 
@@ -242,17 +267,27 @@ def main(argv=None):
     parser.add_argument('--ram',choices=('on','off'));parser.add_argument('--coalescer',choices=('on','off'))
     parser.add_argument('--qualification',action='store_true')
     parser.add_argument('--protect-sec',type=int,choices=(15,30,60,180))
+    parser.add_argument('--validation-profile',choices=profiles.PROFILES)
     args=parser.parse_args(argv)
     if args.client_qualification:
-        if args.protect_sec is not None:parser.error('--protect-sec belongs to the server case, not the qualification client')
+        if args.protect_sec is not None:
+            parser.error('--protect-sec belongs to the server case, not the qualification client')
+        options={}
+        if args.validation_profile is not None:
+            if args.policy is None:parser.error('qualification profile requires explicit --policy')
+            row=config(args.policy,False,False,validation_profile=args.validation_profile)
+            def check_geometry(text,dirs,**kwargs):
+                return profiles.check_geometry(text,dirs,row,**kwargs)
+            options['geometry_check']=check_geometry
         plan=runtime.workload.load(args.plan);manifest=runtime.workload.load(args.routes)
-        report=qualifier.qualify(args.build/'libdfkv.so','n=127.0.0.1:12001',plan,manifest,args.output,routes_directory=args.routes.parent)
+        report=qualifier.qualify(args.build/'libdfkv.so','n=127.0.0.1:12001',plan,manifest,args.output,
+            routes_directory=args.routes.parent,**options)
         return 0 if report['passed'] else 1
     if any(value is None for value in (args.dir,args.registration,args.case_id,args.policy,args.ram,args.coalescer)):
         parser.error('single case requires dirs, registration, case ID and explicit policy/RAM/coalescer')
     result=run(args.build,args.dir,args.output,args.case_id,args.plan,args.routes,args.registration,
         policy=args.policy,ram=args.ram=='on',coalescer=args.coalescer=='on',qualification=args.qualification,
-        protect_sec=args.protect_sec)
+        protect_sec=args.protect_sec,validation_profile=args.validation_profile)
     summary=dict(passed=result['passed'],output=str(args.output),route_fingerprint=result['route_fingerprint'])
     if not result['passed']:summary.update(_failure_diagnostics(result,args.output))
     print(json.dumps(summary),flush=True)
