@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -111,6 +112,16 @@ class FixedCaseTest(unittest.TestCase):
         for name in ('routes.json','identities.jsonl','routes.bin','oracle.stdout','oracle.stderr'):
             (source/name).write_text(json.dumps(manifest) if name=='routes.json' else '')
         healthy='dfkv_storage_healthy 1\ndfkv_slab_healthy 1\ndfkv_errors_total 0\ndfkv_uring_init_fallbacks_total 0\n'
+        def ready(server,port,log,policy):
+            # Match real startup semantics: do not launch a .01s client until
+            # the fixture installed its SIGTERM handler and published ready.
+            # A mocked immediate readiness used to race Python process startup.
+            deadline=time.monotonic()+3
+            while time.monotonic()<deadline:
+                if log.exists() and 'received buckets=' in log.read_text():return healthy
+                if server.poll() is not None:raise RuntimeError('fixture server exited before ready')
+                time.sleep(.005)
+            raise TimeoutError('fixture server readiness deadline')
         original_run_client=runner.runtime.mixed.run_client
         report=dict(passed=True,transport='rdma',qualification_only=True,business_requests=0,
                     puts=[dict(object_id=i) for i in range(9)],client_closed=True,route_fingerprint='a'*64)
@@ -134,7 +145,7 @@ class FixedCaseTest(unittest.TestCase):
             (runner.runtime,'preflight',dict(return_value={'passed':True,'fixture':'budget'})),
             (runner,'check_routes',dict(return_value=None)),(runner.lifecycle,'ensure_idle',dict(return_value=None)),
             (runner.lifecycle,'volume_snapshot',dict(return_value=[dict(marker='fixture')]*3)),
-            (runner.runtime.baseline,'_ready',dict(return_value=healthy)),
+            (runner.runtime.baseline,'_ready',dict(side_effect=ready)),
             (runner.runtime.baseline,'_scrape',dict(return_value=healthy)),
             (runner.runtime,'check_geometry',dict(return_value=None)),
             (runner.profiles,'check_geometry',dict(return_value=None)),(runner,'check_startup',dict(return_value=None)),

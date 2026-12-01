@@ -17,7 +17,7 @@ from test_resident_donor import metrics
 
 
 class ResidentCaseTest(unittest.TestCase):
-    def fake_case(self,*,qualification=False,hot_mode='mixed',timeout=False,early_exit=False,failure_scrape_error=False):
+    def fake_case(self,*,qualification=False,hot_mode='mixed',timeout=False,early_exit=False,failure_scrape_error=False,metric_gap=False):
         temporary=tempfile.TemporaryDirectory();self.addCleanup(temporary.cleanup);root=Path(temporary.name)
         build=root/'build';build.mkdir();parent=root/'data';parent.mkdir();store=parent/'fixed';output=root/'out';registration=root/'registration'
         header=struct.pack('=IIQQI',0x424C534D,3,runner.workload.EXTENT,runner.workload.A_SLOT,12)+bytes(36)
@@ -38,11 +38,16 @@ class ResidentCaseTest(unittest.TestCase):
             return before
         original=runner.runtime.mixed.run_client
         client_failed=False
+        fetch_count=0
         def scrape(*unused):
+            nonlocal fetch_count
+            fetch_count+=1
+            if metric_gap and fetch_count==1:raise runner.runtime.baseline.MetricFetchTimeout('injected periodic gap')
             if failure_scrape_error and client_failed:raise RuntimeError('diagnostic scrape failed')
             return before
         def client(command,env,log,sampler,**kwargs):
             nonlocal client_failed
+            self.assertTrue(sampler.isolate_metric_fetch_errors)
             self.assertEqual('--qualification' in command,qualification)
             self.assertEqual(command[command.index('--policy')+1],'lifetime')
             self.assertEqual(command[command.index('--store')+1],str(store))
@@ -79,6 +84,8 @@ class ResidentCaseTest(unittest.TestCase):
         for qualification,mode in [(True,'cold'),(False,'mixed')]:
             result,output,store=self.fake_case(qualification=qualification,hot_mode=mode)
             self.assertTrue(result['passed'],result)
+            self.assertEqual(result['cases'][0]['metric_observation_gap_count'],0)
+            self.assertIn('transport-fetch-gaps-recorded',result['cases'][0]['periodic_observation'])
             self.assertNotIn('failure_metrics',result['cases'][0]);self.assertFalse((output/'failure.prom').exists())
             self.assertEqual(result['volume_count'],1);self.assertEqual(len(result['volume_identities']),1)
             self.assertEqual(result['server_visible_paths'],[str(store)])
@@ -89,6 +96,16 @@ class ResidentCaseTest(unittest.TestCase):
             self.assertEqual((output/'slab_meta.bin').stat().st_size,64)
             for pid in (result['server_pid'],result['client_process']['pid']):
                 with self.assertRaises(ChildProcessError):os.waitpid(pid,os.WNOHANG)
+
+    def test_periodic_fetch_gap_preserves_controller_client_terminal_and_required_evidence(self):
+        result,output,_=self.fake_case(qualification=True,metric_gap=True)
+        self.assertTrue(result['passed'],result['errors'])
+        self.assertEqual(result['cases'][0]['metric_observation_gap_count'],1)
+        self.assertEqual(result['client_process']['exit'],0)
+        self.assertTrue(result['client_process']['reaped']);self.assertTrue(result['server_reaped'])
+        self.assertTrue((output/'client/report.json').is_file())
+        gap=json.loads((output/'metric-observation-gaps.json').read_text())[0]
+        self.assertIsNone(gap['metrics']);self.assertTrue((output/'after.prom').is_file())
 
     def test_actual_client_timeout_is_failure_and_server_is_reaped(self):
         result,output,store=self.fake_case(timeout=True)

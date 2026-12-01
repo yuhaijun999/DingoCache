@@ -490,6 +490,26 @@ def verify_routes(manifest,plan,store,directory,helper):
         raise ValueError('single-store full route/identity/helper contract changed')
 
 
+def capture_phase_snapshot(directory,name,store,policy,prior):
+    """Persist each phase's timing/hash before another business call starts.
+
+    This diagnostic sidecar survives a later missing report; it is not a
+    replacement for the sealed workload ledger or a qualification verdict.
+    """
+    if re.fullmatch(r'[a-z0-9_]{1,64}',name) is None:
+        raise ValueError('unsafe phase snapshot name')
+    began=time.monotonic_ns();text=runtime.baseline._scrape(12010)
+    filename='phase-'+name+'.prom';directory=Path(directory)
+    with (directory/filename).open('x') as stream:stream.write(text)
+    try:gate=phase_gate(name,text,prior,store,policy)
+    except (ValueError,RuntimeError) as error:gate=dict(passed=False,error=f'{type(error).__name__}: {error}')
+    prior[name]=text
+    row=dict(name=name,file=filename,sha256=hashlib.sha256(text.encode()).hexdigest(),
+        started_ns=began,finished_ns=time.monotonic_ns(),gate=gate)
+    write(directory/('phase-'+name+'.json'),row)
+    return row
+
+
 def capture_client_metrics(backend,directory):
     # Diagnostics must happen while the C handle is live. A failed snapshot
     # cannot replace the original replay exception or turn an unknown PUT ACK
@@ -523,12 +543,7 @@ def main(argv=None):
     if args.command=='check':print(json.dumps(check(plan,prefix_delayed.load(args.report)),sort_keys=True));return 0
     native_shape(plan);args.output.mkdir(exist_ok=False);prior={}
     def snapshot(name):
-        began=time.monotonic_ns();text=runtime.baseline._scrape(12010);filename='phase-'+name+'.prom'
-        (args.output/filename).write_text(text)
-        try:gate=phase_gate(name,text,prior,args.store,args.policy)
-        except (ValueError,RuntimeError) as error:gate=dict(passed=False,error=f'{type(error).__name__}: {error}')
-        prior[name]=text
-        return dict(name=name,file=filename,sha256=hashlib.sha256(text.encode()).hexdigest(),started_ns=began,finished_ns=time.monotonic_ns(),gate=gate)
+        return capture_phase_snapshot(args.output,name,args.store,args.policy,prior)
     sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'integration/common/src'))
     from disk_scenarios import load_library
     backend=None

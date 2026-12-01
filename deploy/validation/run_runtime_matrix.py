@@ -244,11 +244,16 @@ def check_admissions(before, after, document, report):
 
 class Sampler(boundary.Sampler):
     """Retain overlapping MR/RAM gauge observations without summing them."""
-    def __init__(self, directory, pid, receipt, ram_enabled):
+    def __init__(self, directory, pid, receipt, ram_enabled, *,
+                 isolate_metric_fetch_errors=False):
+        if type(isolate_metric_fetch_errors) is not bool:
+            raise ValueError('metric fetch isolation must be boolean')
         super().__init__(directory, pid, receipt)
         self.ram_enabled = ram_enabled
         self.gauges = []
         self.client_process = None
+        self.isolate_metric_fetch_errors = isolate_metric_fetch_errors
+        self.metric_gaps = []
 
     def set_client_process(self, child):
         if (not isinstance(child, subprocess.Popen) or self.client_process is not None or
@@ -265,8 +270,27 @@ class Sampler(boundary.Sampler):
             scope='owned-client-exited-during-resource-observation-not-zero-usage'))
 
     def sample(self):
-        # Server and metric failures remain fatal, independently of client exit.
-        self.metrics.sample()
+        # Only the bounded HTTP fetch is isolated. Validation, identity checks,
+        # resource reads and persistence stay outside the catch and fail closed.
+        metric_available = True
+        if self.isolate_metric_fetch_errors:
+            begin = time.monotonic()
+            try:
+                text = baseline._scrape(12010)
+            except baseline.MetricFetchError as error:
+                metric_available = False
+                self.metric_gaps.append(dict(
+                    server_pid=self.metrics.pid,
+                    started_monotonic_sec=begin,
+                    finished_monotonic_sec=time.monotonic(),
+                    reason=f'{type(error).__name__}: {error}', metrics=None,
+                    scope='periodic-metric-fetch-gap-not-zero-or-health-proof'))
+                (self.directory / 'metric-observation-gaps.json').write_text(
+                    json.dumps(self.metric_gaps, indent=2) + '\n')
+            if metric_available:
+                self.metrics.sample(text=text, started_monotonic_sec=begin)
+        else:
+            self.metrics.sample()
         self.rows.append(self.server.sample())
         try:
             if self.receipt.get('state') == 'running':
@@ -297,6 +321,8 @@ class Sampler(boundary.Sampler):
                             self._omit_client(child, begin, code, 'exit observed by postcheck; row conservatively omitted')
         finally:
             (self.directory / 'resource-samples.json').write_text(json.dumps(self.rows, indent=2) + '\n')
+        if not metric_available:
+            return  # Never relabel an earlier gauge snapshot as current.
         metric_row = self.metrics.rows[-1]
         observation = matrix_resources.snapshot(
             (self.directory / metric_row['file']).read_text(), ram_enabled=self.ram_enabled)

@@ -260,9 +260,11 @@ class Sampler:
         self.rows = []
         self.identity = None
 
-    def sample(self):
-        begin = time.monotonic()
-        text = baseline._scrape(12010)
+    def sample(self, text=None, started_monotonic_sec=None):
+        """Persist one fresh body and its actual fetch-start interval."""
+        begin = time.monotonic() if started_monotonic_sec is None else started_monotonic_sec
+        if text is None:
+            text = baseline._scrape(12010)
         status = self.proc.joinpath('status').read_text()
         # comm may contain spaces: fields after the final ')' start at field3.
         fields = self.proc.joinpath('stat').read_text().rsplit(')', 1)[1].split()
@@ -312,14 +314,24 @@ def run_client(command, env, log_path, sampler, *, timeout=CLIENT_TIMEOUT_SEC, r
                 attach(child)
             start = time.monotonic()
             next_sample = start
-            while child.poll() is None:
+            while True:
+                code = child.poll()
+                # Preserve a nonzero terminal exit even if observation crossed
+                # the deadline. A zero exit first observed late is not success.
+                if code is not None and code != 0:
+                    break
                 now = time.monotonic()
                 if now - start >= timeout:
                     raise TimeoutError('owned client process deadline exceeded')
+                if code is not None:
+                    break
                 if now >= next_sample:
                     sampler.sample()
                     next_sample = time.monotonic() + SAMPLE_INTERVAL_SEC
-                time.sleep(.2)
+                    # Synchronous fetch has its own bounded timeout; it cannot
+                    # be interrupted here. Recheck exit/deadline before sleep.
+                    continue
+                time.sleep(min(.2, max(0, timeout - (now - start))))
             code = child.wait(timeout=3)
             receipt.update(state='exited' if code == 0 else 'failed_exit', exit=code, reaped=True)
             if code != 0:

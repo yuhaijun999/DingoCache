@@ -61,7 +61,8 @@ def preflight(store):
 
 def tools():
     return dict(runtime._tools(),**runtime.mixed._hashes([Path(__file__),Path(workload.__file__),
-        Path(lifecycle.__file__),Path(profiles.__file__)]))
+        Path(lifecycle.__file__),Path(profiles.__file__),
+        Path(__file__).with_name('donor_observation.py')]))
 
 
 def audit_phases(plan,report,directory,store,policy):
@@ -104,7 +105,8 @@ def run(build,store,output,registration,case_id,plan_path,routes_path,*,policy,p
         workload.verify_routes(manifest,plan,store,route_dir,binaries[2])
         frozen=tools();frozen_build=runtime.mixed._hashes(binaries)
         frozen_assets=runtime.mixed._hashes([local_plan,*route_dir.iterdir()])
-        row.update(data_dirs=[str(store)],environment={k:v for k,v in profiles.environment(row).items() if k.startswith('DFKV_')},client_process={})
+        row.update(periodic_observation='transport-fetch-gaps-recorded; mandatory evidence remains strict',
+            data_dirs=[str(store)],environment={k:v for k,v in profiles.environment(row).items() if k.startswith('DFKV_')},client_process={})
         result=dict(model='resident-donor-case-v1',formal_ab=False,passed=False,errors=[],cases=[row],
             qualification_only=qualification,capacity_bytes=workload.CAPACITY,volume_count=1,
             plan_document_sha256=plan['sha256'],plan_sha256=runtime.baseline.file_sha(local_plan),
@@ -134,7 +136,8 @@ def run(build,store,output,registration,case_id,plan_path,routes_path,*,policy,p
                 profiles.check_startup((output/'server.log').read_text(),row)
                 header=geometry_header(store);(output/'slab_meta.bin').write_bytes(header)
                 row['persisted_geometry_sha256']=hashlib.sha256(header).hexdigest()
-                sampler=runtime.Sampler(output,server.pid,row['client_process'],False)
+                sampler=runtime.Sampler(output,server.pid,row['client_process'],False,
+                    isolate_metric_fetch_errors=True)
                 runtime.mixed.run_client(client,profiles.environment(row),output/'client.log',sampler,timeout=timeout,receipt=row['client_process'])
                 check_frozen();after=runtime.baseline._scrape(12010);(output/'after.prom').write_text(after)
                 report=prefix_delayed.load(output/'client/report.json')
@@ -166,7 +169,9 @@ def run(build,store,output,registration,case_id,plan_path,routes_path,*,policy,p
             row['failure_metrics']=observation
             if not isinstance(error,Exception):raise
         finally:
-            if sampler is not None and sampler.client is not None:row['client_process']['starttime_ticks']=sampler.client.starttime_ticks
+            if sampler is not None:
+                row['metric_observation_gap_count']=len(sampler.metric_gaps)
+                if sampler.client is not None:row['client_process']['starttime_ticks']=sampler.client.starttime_ticks
             if server is not None:
                 try:
                     if server.poll() is not None:raise RuntimeError('owned server exited before requested stop')

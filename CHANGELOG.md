@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Isolate opt-in resident-donor periodic metric transport gaps from client
+  termination; preserve strict mandatory evidence, process deadlines and
+  conservative sync-tail diagnostics without changing production policy.
+
 - Add bounded single-store resident-donor diagnostics, matched-work allocator
   observations and complete prefix membership accounting; preserve production
   policy/defaults and keep isolated mechanism evidence separate from formal A/B.

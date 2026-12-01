@@ -1,6 +1,7 @@
 """Resident donor planning, fake scheduling and exact raw-metric eligibility."""
 import copy
 import ctypes as ct
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -215,6 +216,30 @@ class ResidentDonorTest(unittest.TestCase):
                 self.assertNotEqual(subprocess.run(command,input=inputs,text=True,capture_output=True,timeout=10).returncode,0)
             (Path(root)/'cold/identities.jsonl').write_bytes(b'changed')
             with self.assertRaises(ValueError):donor.verify_routes(manifest,plan,store,Path(root)/'cold',helper)
+
+
+class PhaseEvidenceTest(unittest.TestCase):
+    def test_sidecar_precedes_next_phase_and_survives_fetch_failure(self):
+        with tempfile.TemporaryDirectory() as root:
+            with mock.patch.object(donor.runtime.baseline,'_scrape',return_value='raw phase metrics'), \
+                 mock.patch.object(donor,'phase_gate',return_value={'passed':True}):
+                prior={};row=donor.capture_phase_snapshot(root,'initial','/store','lifetime',prior)
+                self.assertEqual(json.loads((Path(root)/'phase-initial.json').read_text()),row)
+                self.assertEqual(row['sha256'],hashlib.sha256((Path(root)/row['file']).read_bytes()).hexdigest())
+                with self.assertRaises(FileExistsError):donor.capture_phase_snapshot(root,'initial','/store','lifetime',prior)
+            with mock.patch.object(donor.runtime.baseline,'_scrape',side_effect=TimeoutError('required phase timeout')):
+                with self.assertRaises(TimeoutError):donor.capture_phase_snapshot(root,'after_a','/store','lifetime',prior)
+            self.assertFalse((Path(root)/'phase-after_a.json').exists())
+            self.assertTrue((Path(root)/'phase-initial.json').is_file())
+            self.assertEqual(set(prior),{'initial'})
+
+    def test_unsafe_name_and_failed_gate_cannot_claim_success(self):
+        with tempfile.TemporaryDirectory() as root:
+            with self.assertRaises(ValueError):donor.capture_phase_snapshot(root,'../escape','/store','legacy',{})
+            with mock.patch.object(donor.runtime.baseline,'_scrape',return_value='bad metrics'), \
+                 mock.patch.object(donor,'phase_gate',side_effect=ValueError('unhealthy')):
+                row=donor.capture_phase_snapshot(root,'initial','/store','legacy',{})
+            self.assertFalse(row['gate']['passed']);self.assertIn('unhealthy',row['gate']['error'])
 
 
 class NativeClientMetricsTest(unittest.TestCase):

@@ -71,15 +71,44 @@ def stop_owned(server):
 
 
 HTTP_TIMEOUT_SEC = 3
+
+
+class MetricFetchError(OSError):
+    """A bounded HTTP transport failure, not payload or observer corruption."""
+
+
+class MetricFetchTimeout(TimeoutError, MetricFetchError):
+    """The owned HTTP fetch child exceeded its whole-request deadline."""
+
+
 _SCRAPE_CODE = """
+import errno
+import http.client
 import sys
+import urllib.error
 import urllib.request
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-with opener.open('http://127.0.0.1:' + sys.argv[1] + '/' + sys.argv[2], timeout=1) as response:
-    body = response.read(4 * 1024 * 1024 + 1)
-    if len(body) > 4 * 1024 * 1024:
-        raise ValueError('metrics response exceeds 4 MiB')
-    sys.stdout.buffer.write(body)
+try:
+    with opener.open('http://127.0.0.1:' + sys.argv[1] + '/' + sys.argv[2], timeout=1) as response:
+        body = response.read(4 * 1024 * 1024 + 1)
+except urllib.error.HTTPError:
+    raise  # An HTTP rejection is not a missing transport observation.
+except (urllib.error.URLError, http.client.IncompleteRead, OSError) as error:
+    reason = error.reason if isinstance(error, urllib.error.URLError) else error
+    network_errors = {errno.ECONNREFUSED, errno.ECONNRESET, errno.ECONNABORTED,
+                      errno.ETIMEDOUT, errno.EHOSTUNREACH, errno.ENETUNREACH,
+                      errno.EPIPE, errno.ENETDOWN, errno.ENETRESET}
+    # A local FD/memory/import failure can occur inside URL open/read too.
+    # Missing observation must not conceal EMFILE, ENOMEM or unknown failures.
+    if not (isinstance(error, http.client.IncompleteRead) or
+            isinstance(reason, TimeoutError) or
+            isinstance(reason, OSError) and reason.errno in network_errors):
+        raise
+    sys.stderr.write(type(error).__name__ + ': ' + str(error))
+    sys.exit(75)  # Reserved for classified network open/read failures only.
+if len(body) > 4 * 1024 * 1024:
+    raise ValueError('metrics response exceeds 4 MiB')
+sys.stdout.buffer.write(body)  # Pipe/output failures are not transport gaps.
 """
 
 
@@ -96,10 +125,13 @@ def _scrape(port, path='metrics'):
                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE, timeout=HTTP_TIMEOUT_SEC, check=True)
     except subprocess.TimeoutExpired as error:
-        raise TimeoutError('whole metrics HTTP request deadline') from error
+        raise MetricFetchTimeout('whole metrics HTTP request deadline') from error
     except subprocess.CalledProcessError as error:
-        raise OSError('local metrics request failed: ' +
-                      error.stderr[:4000].decode('utf-8', errors='replace')) from error
+        message = ('local metrics request failed: ' +
+                   error.stderr[:4000].decode('utf-8', errors='replace'))
+        if error.returncode == 75:
+            raise MetricFetchError(message) from error
+        raise OSError(message) from error
     return completed.stdout.decode('utf-8')
 
 
