@@ -369,6 +369,15 @@ if(DFKV_BUILD_TESTS)
                 -p test_${runtime_test}.py)
       set_tests_properties(python_${runtime_test} PROPERTIES TIMEOUT 60)
     endforeach()
+    foreach(donor_test donor_cost_summary resident_donor resident_donor_case)
+      add_test(NAME python_${donor_test}
+        COMMAND ${PYTHON3} -m unittest discover
+                -s ${CMAKE_CURRENT_SOURCE_DIR}/test/python
+                -p test_${donor_test}.py)
+      set_tests_properties(python_${donor_test} PROPERTIES TIMEOUT 180)
+    endforeach()
+    set_tests_properties(python_resident_donor PROPERTIES
+      ENVIRONMENT "DFKV_ROUTE_PROBE=$<TARGET_FILE:dfkv_disk_route_probe>")
     add_test(NAME python_disk_route_probe
       COMMAND ${PYTHON3} -m unittest discover
               -s ${CMAKE_CURRENT_SOURCE_DIR}/test/python

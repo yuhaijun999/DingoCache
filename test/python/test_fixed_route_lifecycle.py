@@ -16,6 +16,7 @@ import zlib
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'deploy/validation'))
 import fixed_route_lifecycle as lifecycle
 
+REAL_VOLUME_SNAPSHOT=lifecycle.volume_snapshot
 REAL_IDLE=lifecycle.ensure_idle
 REAL_FD_CHECK=lifecycle.ensure_no_open_files
 
@@ -194,5 +195,60 @@ class LifecycleTest(unittest.TestCase):
                     self.assertEqual(child.wait(timeout=3),0)
                     self.assertTrue(lifecycle.cleanup(self.registration,gate)['passed'])
                 finally:child.wait(timeout=3)
+
+class SingleVolumeLifecycleTest(unittest.TestCase):
+    # Share fixture helpers without rerunning inherited historical test methods.
+    setUp=LifecycleTest.setUp
+    make_paths=LifecycleTest.make_paths
+    case=LifecycleTest.case
+    complete=LifecycleTest.complete
+    def test_explicit_single_volume_registration_cleanup_and_chain(self):
+        self.dirs=self.dirs[:1]
+        with mock.patch.object(lifecycle,'volume_snapshot',return_value=[dict(marker='single')]):
+            with lifecycle.Case(self.registration,self.dirs,self.output,'a',self.fingerprint,volume_count=1) as case:
+                (self.dirs[0]/'slab_state').write_bytes(clean_state())
+                result=case.finish(dict(passed=True,server_pid=999999,server_starttime_ticks=1,server_exit=0,server_reaped=True,
+                    client_process=dict(pid=999998,starttime_ticks=1,exit=0,reaped=True)))
+            self.assertEqual(result['volume_count'],1)
+            state=json.loads((self.registration/'state.json').read_text());self.assertEqual(state['volume_count'],1)
+            gate=dict(schema='dfkv-fixed-route-cleanup-gate-v1',passed=True,case_id='a',route_fingerprint=self.fingerprint,
+                case_json_sha256=lifecycle.file_sha(self.output/'case.json'),archive_sha256='b'*64,audit_sha256='c'*64,
+                output_files_sha256=lifecycle.file_inventory(self.output))
+            path=self.root/'single-gate.json';path.write_text(json.dumps(gate))
+            original=json.loads((self.registration/'state.json').read_text())
+            for altered in (dict(original,volume_count=3),dict(original,volume_count=True),
+                            {k:v for k,v in original.items() if k!='volume_count'}):
+                (self.registration/'state.json').write_text(json.dumps(altered))
+                with self.assertRaisesRegex(ValueError,'registered volume count invalid'):lifecycle.cleanup(self.registration,path)
+                self.assertTrue(self.dirs[0].exists())
+            (self.registration/'state.json').write_text(json.dumps(original))
+            receipt=lifecycle.cleanup(self.registration,path);self.assertEqual(receipt['volume_count'],1)
+            self.assertFalse(self.dirs[0].exists())
+            with lifecycle.Case(self.registration,self.dirs,self.root/'next','b',self.fingerprint,volume_count=1) as second:
+                self.assertIsNotNone(second.previous_cleanup);second.finish(dict(passed=False))
+
+    def test_invalid_volume_count_and_persisted_count_tampering_fail_closed(self):
+        for count in (0,2,4,True,'1'):
+            with self.assertRaises(ValueError):lifecycle.Case(self.registration,self.dirs,self.output,'a',self.fingerprint,volume_count=count)
+        for count in (1,3):
+            with self.assertRaises(ValueError):REAL_VOLUME_SNAPSHOT([],volume_count=count)
+        self.dirs=self.dirs[:1]
+        with mock.patch.object(lifecycle,'volume_snapshot',return_value=[dict(marker='single')]):
+            with lifecycle.Case(self.registration,self.dirs,self.output,'a',self.fingerprint,volume_count=1) as case:case.finish(dict(passed=False))
+            state=json.loads((self.registration/'state.json').read_text())
+            held=self.dirs[0].with_name('held-store');self.dirs[0].rename(held)
+            for changed in (True,3,None):
+                value=dict(state,volume_count=changed);(self.registration/'state.json').write_text(json.dumps(value))
+                with self.assertRaisesRegex(ValueError,'registered volume count changed'):
+                    with lifecycle.Case(self.registration,self.dirs,self.root/'other','b',self.fingerprint,volume_count=1):self.fail('entered tampered scope')
+                self.assertTrue(held.exists());self.assertFalse(self.dirs[0].exists())
+            held.rename(self.dirs[0])
+
+    def test_historical_default_three_state_does_not_gain_single_scope(self):
+        result,gate=self.complete()
+        self.assertNotIn('volume_count',result)
+        self.assertNotIn('volume_count',json.loads((self.registration/'state.json').read_text()))
+        with self.assertRaises(ValueError):lifecycle.Case(self.registration,self.dirs,self.root/'other','b',self.fingerprint,volume_count=1)
+
 
 if __name__=='__main__':unittest.main()

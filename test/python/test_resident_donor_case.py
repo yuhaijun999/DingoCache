@@ -1,0 +1,143 @@
+"""Single-store entry contracts and real owned fixture process failure/reaping."""
+from contextlib import ExitStack,redirect_stdout
+import io
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'deploy/validation'))
+import run_resident_donor_case as runner
+from test_resident_donor import metrics
+
+
+class ResidentCaseTest(unittest.TestCase):
+    def fake_case(self,*,qualification=False,hot_mode='mixed',timeout=False,early_exit=False,failure_scrape_error=False):
+        temporary=tempfile.TemporaryDirectory();self.addCleanup(temporary.cleanup);root=Path(temporary.name)
+        build=root/'build';build.mkdir();parent=root/'data';parent.mkdir();store=parent/'fixed';output=root/'out';registration=root/'registration'
+        header=struct.pack('=IIQQI',0x424C534D,3,runner.workload.EXTENT,runner.workload.A_SLOT,12)+bytes(36)
+        script=build/'dfkv_server';script.write_text('#!/usr/bin/env python3\nimport signal,sys,time\nfrom pathlib import Path\n'+
+            'signal.signal(signal.SIGTERM,lambda *_:sys.exit(0))\n'+
+            'p=Path(sys.argv[sys.argv.index("--dir")+1]);(p/"slab_meta").write_bytes('+repr(header)+')\n'+
+            ('sys.exit(7)\n' if early_exit else 'while True:time.sleep(.05)\n'));script.chmod(0o755)
+        for name in ('libdfkv.so','dfkv_disk_route_probe'):(build/name).write_text('fixture only')
+        plan=runner.workload.generate(hot_mode=hot_mode);plan_path=root/'plan.json';runner.workload.write(plan_path,plan)
+        routes=root/'routes';routes.mkdir();manifest=dict(route_fingerprint='a'*64)
+        for name in ('routes.json','identities.jsonl','oracle.stdout','oracle.stderr'):
+            (routes/name).write_text(json.dumps(manifest) if name=='routes.json' else '')
+        before=metrics(a=0,a_ext=0,pool=12,store=str(store))
+        def ready(server,*unused):
+            import time
+            deadline=time.monotonic()+1
+            while time.monotonic()<deadline and not (store/'slab_meta').exists():time.sleep(.01)
+            return before
+        original=runner.runtime.mixed.run_client
+        client_failed=False
+        def scrape(*unused):
+            if failure_scrape_error and client_failed:raise RuntimeError('diagnostic scrape failed')
+            return before
+        def client(command,env,log,sampler,**kwargs):
+            nonlocal client_failed
+            self.assertEqual('--qualification' in command,qualification)
+            self.assertEqual(command[command.index('--policy')+1],'lifetime')
+            self.assertEqual(command[command.index('--store')+1],str(store))
+            self.assertEqual(kwargs['timeout'],600 if qualification else 1200+185+900)
+            report=dict(passed=True,transport='rdma',qualification_only=qualification)
+            if timeout:code='import time;time.sleep(10)'
+            else:
+                code=('import json,time,sys;from pathlib import Path;time.sleep(.3);'+
+                    'plan=json.loads(Path(sys.argv[sys.argv.index("--plan")+1]).read_text());'+
+                    'assert plan["config"]["hot_mode"]=='+repr(hot_mode)+';'+
+                    'out=Path(sys.argv[sys.argv.index("--output")+1]);out.mkdir();'+
+                    '(out/"received-plan-sha.txt").write_text(plan["sha256"]);'+
+                    '(out/"report.json").write_text('+repr(json.dumps(report))+')')
+            try:
+                return original([sys.executable,'-c',code,*command[2:]],env,log,sampler,
+                    timeout=.02 if timeout else 3,receipt=kwargs['receipt'])
+            except Exception:
+                client_failed=True
+                raise
+        patches=[(runner,'check_paths',dict(return_value=None)),(runner,'preflight',dict(return_value=dict(passed=True))),
+            (runner.workload,'verify_routes',dict(return_value=None)),(runner.lifecycle,'ensure_idle',dict(return_value=None)),
+            (runner.lifecycle,'volume_snapshot',dict(return_value=[dict(marker='single-fixture')])),
+            (runner.runtime.baseline,'_ready',dict(side_effect=ready)),(runner.runtime.baseline,'_scrape',dict(side_effect=scrape)),
+            (runner.profiles,'check_startup',dict(return_value=None)),(runner.runtime.matrix_resources,'snapshot',dict(return_value={})),
+            (runner.runtime.mixed,'run_client',dict(side_effect=client)),(runner.workload,'check',dict(return_value=dict(native={}))),
+            (runner,'audit_phases',dict(return_value={})),(runner.workload,'check_native_counters',dict(return_value={})),
+            (runner.runtime.quick,'check_ports',dict(return_value=None))]
+        with ExitStack() as stack:
+            for owner,name,kwargs in patches:stack.enter_context(mock.patch.object(owner,name,**kwargs))
+            result=runner.run(build,store,output,registration,'fixture',plan_path,routes/'routes.json',policy='lifetime',qualification=qualification)
+        return result,output,store
+
+    def test_actual_owned_children_receive_mode_plan_and_single_store_scope(self):
+        for qualification,mode in [(True,'cold'),(False,'mixed')]:
+            result,output,store=self.fake_case(qualification=qualification,hot_mode=mode)
+            self.assertTrue(result['passed'],result)
+            self.assertNotIn('failure_metrics',result['cases'][0]);self.assertFalse((output/'failure.prom').exists())
+            self.assertEqual(result['volume_count'],1);self.assertEqual(len(result['volume_identities']),1)
+            self.assertEqual(result['server_visible_paths'],[str(store)])
+            self.assertTrue(result['server_reaped']);self.assertEqual(result['server_exit'],0)
+            self.assertTrue(result['client_process']['reaped']);self.assertEqual(result['client_process']['exit'],0)
+            plan=json.loads((output/'plan.json').read_text())
+            self.assertEqual((output/'client/received-plan-sha.txt').read_text(),plan['sha256'])
+            self.assertEqual((output/'slab_meta.bin').stat().st_size,64)
+            for pid in (result['server_pid'],result['client_process']['pid']):
+                with self.assertRaises(ChildProcessError):os.waitpid(pid,os.WNOHANG)
+
+    def test_actual_client_timeout_is_failure_and_server_is_reaped(self):
+        result,output,store=self.fake_case(timeout=True)
+        self.assertFalse(result['passed']);self.assertIn('TimeoutError',' '.join(result['errors']))
+        self.assertTrue(result['server_reaped']);self.assertTrue(result['client_process']['reaped'])
+        self.assertTrue(store.exists());self.assertTrue((output/'case.json').exists())
+
+    def test_early_owned_server_exit_is_not_success(self):
+        result,_,_=self.fake_case(early_exit=True)
+        self.assertFalse(result['passed']);self.assertEqual(result['server_exit'],7);self.assertTrue(result['server_reaped'])
+
+    def test_failure_metrics_saved_before_owned_server_stop(self):
+        result,output,_=self.fake_case(timeout=True)
+        self.assertFalse(result['passed'])
+        observation=result['cases'][0]['failure_metrics']
+        self.assertTrue(observation['passed'],observation)
+        data=(output/observation['file']).read_bytes()
+        self.assertEqual(observation['bytes'],len(data))
+        self.assertEqual(observation['sha256'],runner.hashlib.sha256(data).hexdigest())
+        self.assertGreaterEqual(observation['finished_monotonic_sec'],observation['started_monotonic_sec'])
+        self.assertIn('TimeoutError',' '.join(result['errors']))
+        self.assertTrue(result['server_reaped']);self.assertTrue(result['client_process']['reaped'])
+
+    def test_diagnostic_scrape_error_never_masks_original_timeout(self):
+        result,output,_=self.fake_case(timeout=True,failure_scrape_error=True)
+        self.assertFalse(result['passed']);self.assertIn('TimeoutError',' '.join(result['errors']))
+        observation=result['cases'][0]['failure_metrics']
+        self.assertFalse(observation['passed']);self.assertIn('diagnostic scrape failed',observation['error'])
+        self.assertFalse((output/'failure.prom').exists());self.assertTrue(result['server_reaped'])
+
+    def test_persisted_actual_extent_granularity_count_are_checked(self):
+        with tempfile.TemporaryDirectory() as root:
+            store=Path(root);path=store/'slab_meta'
+            for extent,granularity,count in [(1<<30,1<<20,12),(1<<29,1<<20,12),(1<<30,4096,12),(1<<30,1<<20,4)]:
+                path.write_bytes(struct.pack('=IIQQI',0x424C534D,3,extent,granularity,count)+bytes(36))
+                if (extent,granularity,count)==(1<<30,1<<20,12):self.assertEqual(len(runner.geometry_header(store)),64)
+                else:
+                    with self.assertRaises(ValueError):runner.geometry_header(store)
+            path.write_bytes(b'truncated')
+            with self.assertRaises(ValueError):runner.geometry_header(store)
+
+    def test_wrong_scope_or_profile_rejected_before_server(self):
+        with self.assertRaises(ValueError):runner.check_paths('/mnt/disk2/store','/data/disk1/results/out')
+        with self.assertRaises(ValueError):runner.check_paths(runner.STORE,'/tmp/out')
+        for policy,profile in [('other','class-default'),('legacy','combined-default')]:
+            with self.assertRaises(ValueError):runner.row_config(policy,profile)
+        with mock.patch.object(runner.subprocess,'Popen') as child:
+            with self.assertRaises(ValueError):runner.run('/missing','/bad','/bad','/bad','id','/bad','/bad',policy='legacy')
+            child.assert_not_called()
+
+
+if __name__=='__main__':unittest.main()

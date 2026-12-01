@@ -1,10 +1,10 @@
 // Offline validation only: use the production key mapping and disk ring.
-#include <array>
 #include <charconv>
 #include <cstddef>
 #include <iostream>
 #include <string>
 #include <system_error>
+#include <vector>
 
 #include "client/key_map.h"
 #include "utils/con_hash.h"
@@ -30,13 +30,14 @@ bool DecodeHex(const std::string& text, std::string* decoded) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc != 7) {
-    std::cerr
-        << "usage: dfkv_disk_route_probe PATH WEIGHT PATH WEIGHT PATH WEIGHT\n";
+  if (argc != 3 && argc != 7) {
+    std::cerr << "usage: dfkv_disk_route_probe PATH WEIGHT [PATH WEIGHT PATH "
+                 "WEIGHT]\n";
     return 1;
   }
   dfkv::ConHash ring;
-  std::array<std::string, 3> paths;
+  const size_t path_count = static_cast<size_t>((argc - 1) / 2);
+  std::vector<std::string> paths(path_count);
   for (size_t index = 0; index < paths.size(); ++index) {
     paths[index] = argv[1 + 2 * index];
     const std::string weight_text = argv[2 + 2 * index];

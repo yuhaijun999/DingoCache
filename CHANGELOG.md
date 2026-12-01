@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add bounded single-store resident-donor diagnostics, matched-work allocator
+  observations and complete prefix membership accounting; preserve production
+  policy/defaults and keep isolated mechanism evidence separate from formal A/B.
+
 - Add explicit default-score validation profiles and an opt-in two-hour prefix
   replay with observed client-cost accounting; diagnostic only, production
   defaults unchanged.

@@ -74,7 +74,9 @@ def ensure_idle():
         require(not(command and Path(os.fsdecode(command[0])).name=='dfkv_server'),'another disk server is still alive')
 
 
-def volume_snapshot(paths):
+def volume_snapshot(paths, *, volume_count=3):
+    require(type(volume_count) is int and volume_count in (1,3) and len(paths)==volume_count,
+            'explicit one or three ordered guest volumes required')
     result=[]
     for index,path in enumerate(paths,1):
         mount=Path('/data/disk'+str(index));path=Path(path)
@@ -85,7 +87,7 @@ def volume_snapshot(paths):
         data=marker.read_bytes();require(data and len(data)<=4096,'invalid volume marker')
         result.append(dict(mount=str(mount),dev=root.st_dev,inode=root.st_ino,marker=str(marker),
             marker_inode=info.st_ino,marker_sha256=hashlib.sha256(data).hexdigest()))
-    require(len({r['dev'] for r in result})==3,'three distinct guest volumes required')
+    require(len({r['dev'] for r in result})==volume_count,'distinct guest volumes required')
     return result
 
 
@@ -137,11 +139,13 @@ def _state_clean(root):
 
 class Case:
     """The lock remains held throughout caller-owned server/client execution."""
-    def __init__(self, registration, dirs, output, case_id, fingerprint):
+    def __init__(self, registration, dirs, output, case_id, fingerprint, *, volume_count=3):
         require(type(case_id) is str and re.fullmatch(r'[A-Za-z0-9_-]{1,64}',case_id),'invalid unique case ID')
         require(type(fingerprint) is str and re.fullmatch(r'[0-9a-f]{64}',fingerprint),'invalid route fingerprint')
         self.registration=Path(registration);self.dirs=list(map(Path,dirs));self.output=Path(output)
-        require(len(self.dirs)==3 and len(set(map(str,self.dirs)))==3,'three ordered distinct paths required')
+        require(type(volume_count) is int and volume_count in (1,3),'volume count must be exactly one or three')
+        self.volume_count=volume_count
+        require(len(self.dirs)==volume_count and len(set(map(str,self.dirs)))==volume_count,'ordered distinct paths must match explicit volume count')
         self.case_id=case_id;self.fingerprint=fingerprint;self.finished=False;self.lock=None
         self.instance_id=uuid.uuid4().hex;self.instances=[];self.previous_cleanup=None
     def __enter__(self):
@@ -149,7 +153,8 @@ class Case:
         try:
             ensure_idle()
             for path in self.dirs:_plain_path(path,leaf_missing=True)
-            volumes=volume_snapshot(self.dirs)
+            volumes=(volume_snapshot(self.dirs) if self.volume_count==3 else
+                     volume_snapshot(self.dirs,volume_count=self.volume_count))
             _plain_path(self.output.parent)
             require(not os.path.lexists(self.output),'case output already exists')
             require(all(not os.path.lexists(path) for path in self.dirs),'fixed store exists; no pre-delete or recovery')
@@ -160,6 +165,9 @@ class Case:
             self.state=_read(state_path) if os.path.lexists(state_path) else dict(schema='dfkv-fixed-route-lifecycle-v1',
                 registration_id=uuid.uuid4().hex,server_visible_paths=list(map(str,self.dirs)),
                 route_fingerprint=self.fingerprint,volume_identities=volumes,status='registered',case_ids=[])
+            if not os.path.lexists(state_path) and self.volume_count==1:self.state['volume_count']=1
+            require(type(self.state.get('volume_count',3)) is int and
+                    self.state.get('volume_count',3)==self.volume_count,'registered volume count changed')
             require(self.state['server_visible_paths']==list(map(str,self.dirs)) and
                     self.state['route_fingerprint']==self.fingerprint and self.state['volume_identities']==volumes,
                     'registered paths/route/volumes changed')
@@ -195,6 +203,7 @@ class Case:
                     case_directory_instances=self.instances,route_fingerprint=self.fingerprint,
                     registration_id=self.state['registration_id'],volume_identities=self.state['volume_identities'],
                     previous_cleanup_receipt=self.previous_cleanup)
+        if self.volume_count==1:result['volume_count']=1
         _write(self.output/'case.json',result)
         self.state.update(status='retained' if result.get('passed') is True else 'failed',
                           case_json_sha256=file_sha(self.output/'case.json'))
@@ -212,8 +221,13 @@ def cleanup(registration,gate_path):
     with locked(registration) as registration:
         ensure_idle();state=_read(registration/'state.json');gate=_read(gate_path)
         require(state['status']=='retained','only a successful retained case may be cleaned')
-        require(volume_snapshot(state['server_visible_paths'])==state['volume_identities'],'guest volumes changed')
+        count=state.get('volume_count',3)
+        require(type(count) is int and count in (1,3) and len(state['server_visible_paths'])==count,'registered volume count invalid')
+        volumes=(volume_snapshot(state['server_visible_paths']) if count==3 else
+                 volume_snapshot(state['server_visible_paths'],volume_count=count))
+        require(volumes==state['volume_identities'],'guest volumes changed')
         output=_plain_path(state['output']);result=_read(output/'case.json')
+        require(type(result.get('volume_count',3)) is int and result.get('volume_count',3)==count,'case volume count differs from registration')
         require(gate.get('schema')=='dfkv-fixed-route-cleanup-gate-v1' and gate.get('passed') is True,'archive/audit gate missing')
         for name in ('case_id','route_fingerprint','case_json_sha256'):
             require(gate.get(name)==state[name],'cleanup gate identity/hash mismatch '+name)
@@ -244,6 +258,7 @@ def cleanup(registration,gate_path):
             case_directory_instances=state['case_directory_instances'],case_json_sha256=state['case_json_sha256'],
             previous_cleanup_receipt=result['previous_cleanup_receipt'],
             archive_sha256=gate['archive_sha256'],audit_sha256=gate['audit_sha256'],gate_sha256=file_sha(gate_path),removed=[])
+        if count==1:receipt['volume_count']=1
         state['status']='cleaning';_write(registration/'state.json',state)
         receipt_path=registration/('cleanup-'+state['instance_id']+'.json');_write(receipt_path,receipt)
         try:
